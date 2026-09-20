@@ -23,7 +23,7 @@ from torch.utils.checkpoint import checkpoint
 ROOT = Path(__file__).resolve().parents[1]
 YUE2 = ROOT / "models/yue2"
 sys.path.insert(0, str(ROOT / "scripts"))
-from train_inverse_tokenizer import InverseTokenizer, instnorm, predict as head_predict  # noqa: E402
+from train_inverse_tokenizer import InverseTokenizer, Track, instnorm, predict as head_predict  # noqa: E402
 VOCAB = 32768
 FEAT = "mert_L_12_16_20_23.npy"
 
@@ -91,16 +91,16 @@ def main():
 
     # ---- data ----
     def load_real(d):
-        m = np.load(d / FEAT); z = np.load(d / "latent_true.npy").astype(np.float32); n = min(m.shape[1], len(z))
-        return dict(name=d.name, mert=instnorm(m[:, :n]).astype(np.float16), lat=z[:n], prefix=[int(v) for v in np.load(d / "prefix.npy")])
+        z = np.load(d / "latent_true.npy").astype(np.float32); tr = Track(d / FEAT, None, len(z))
+        return dict(name=d.name, tr=tr, lat=z[:tr.n], prefix=[int(v) for v in np.load(d / "prefix.npy")])
     real_dirs = sorted(d for rd in args.real_dirs for d in Path(rd).iterdir() if (d / "prefix.npy").exists() and (d / FEAT).exists())
     real_dirs.sort(key=lambda d: hashlib.md5(d.name.encode()).hexdigest()); hold_dirs, real_dirs = real_dirs[:args.hold], real_dirs[args.hold:]
     if args.max_real: real_dirs = real_dirs[:args.max_real]
-    real = [load_real(d) for d in real_dirs if len(np.load(d / "latent_true.npy")) >= args.win]; hold = [load_real(d) for d in hold_dirs]
+    real = [load_real(d) for d in real_dirs if len(np.load(d / "latent_true.npy", mmap_mode="r")) >= args.win]; hold = [load_real(d) for d in hold_dirs]
     def load_minted(d):
-        m = np.load(d / FEAT); y = np.load(d / "semantic.npy").astype(np.int64); n = min(m.shape[1], len(y))
+        y = np.load(d / "semantic.npy").astype(np.int64); tr = Track(d / FEAT, y, len(y))
         r = json.load(open(d / "request.json")) if (d / "request.json").exists() else {}
-        it = dict(name=d.name, mert=instnorm(m[:, :n]).astype(np.float16), tok=y[:n], style=r.get("style", ""), lyrics=r.get("lyrics", ""))
+        it = dict(name=d.name, tr=tr, tok=tr.y, style=r.get("style", ""), lyrics=r.get("lyrics", ""))
         if (d / "latent.npy").exists(): it["lat_path"] = d / "latent.npy"
         return it
     minted_dirs = sorted(d for md in args.minted_dirs for d in Path(md).iterdir() if (d / FEAT).exists() and (d / "semantic.npy").exists())
@@ -142,8 +142,9 @@ def main():
         p = torch.softmax(logits.float(), -1); idx = p.argmax(-1); hard = F.one_hot(idx, VOCAB).float()
         return ((hard + (p - p.detach())).to(Ecodec.dtype)) @ Ecodec, idx
     def sample_t(): return float(np.clip(torch.sigmoid(torch.randn(())).item(), 0.02, 0.98))
-    def window(item, key, s=None):
-        n = len(item[key]); s = random.randint(0, max(0, n - args.win)) if s is None else s; return s, item["mert"][:, s:s + args.win], item[key][s:s + args.win]
+    def window(item, key, s=None):            # -> start, normalised float32 feats [K,w,1024], target slice
+        n = min(len(item[key]), item["tr"].n); s = random.randint(0, max(0, n - args.win)) if s is None else s
+        return s, item["tr"].window(s, args.win), item[key][s:s + args.win]
     def soft_ce(lg, y):
         logp = F.log_softmax(lg.float(), -1); return (0.7 * (-logp.gather(1, y[:, None])[:, 0]) + 0.25 * (-(logp.gather(1, NB[y]) * NW[y]).sum(1)) + 0.05 * (-logp.mean(1))).mean()
 
@@ -155,13 +156,13 @@ def main():
             for frac in (0.3, 0.6):
                 s = int(n * frac) if n * frac + args.win <= n else max(0, n - args.win); _, m, z = window(it, "lat", s)
                 if len(z) < args.win: continue
-                with torch.autocast("cuda", dtype=torch.bfloat16): idx = head(torch.tensor(instnorm(m.astype(np.float32))[None], device=dev))[0].float().argmax(-1)
+                with torch.autocast("cuda", dtype=torch.bfloat16): idx = head(torch.tensor(m[None], device=dev))[0].float().argmax(-1)
                 reps.append(float((idx[1:] == idx[:-1]).float().mean())); noise = torch.randn(args.win, 64, generator=g).to(dev)
                 for t in (0.2, 0.5, 0.8): tot += flow_loss(it["prefix"], Ecodec[idx], torch.tensor(z, device=dev), t, noise, False, False).item(); cnt += 1
         t1 = tot_ = 0
         for it in mval[:40]:
             _, m, y = window(it, "tok")
-            with torch.autocast("cuda", dtype=torch.bfloat16): idx = head(torch.tensor(m.astype(np.float32)[None], device=dev))[0].float().argmax(-1).cpu().numpy()
+            with torch.autocast("cuda", dtype=torch.bfloat16): idx = head(torch.tensor(m[None], device=dev))[0].float().argmax(-1).cpu().numpy()
             t1 += (idx[:len(y)] == y).sum(); tot_ += len(y)
         head.train(bool(args.train_head)); return tot / max(cnt, 1), t1 / max(tot_, 1), float(np.mean(reps)) if reps else 0.0
 
@@ -182,7 +183,7 @@ def main():
             ln = flow_loss(minted_prefix(it), Ecodec[torch.tensor(y[:n], device=dev)], torch.tensor(z[:n], device=dev), t, noise[:n], False, True); lc = torch.zeros((), device=dev)
         else:                                                                       # real window through the head
             it = random.choice(real); s, m, z = window(it, "lat")
-            with torch.autocast("cuda", dtype=torch.bfloat16): lg = head(torch.tensor(m.astype(np.float32)[None], device=dev))[0]
+            with torch.autocast("cuda", dtype=torch.bfloat16): lg = head(torch.tensor(m[None], device=dev))[0]
             emb, _ = st_embed(lg)
             ln = flow_loss(it["prefix"], emb, torch.tensor(z, device=dev), t, noise, bool(args.train_head), bool(args.train_lora))
             lc = torch.zeros((), device=dev)
@@ -191,7 +192,7 @@ def main():
                 for _ in range(args.ce_bs):
                     mi = random.choice(mtrain); _, mm, yy = window(mi, "tok")
                     if mm.shape[1] < args.win: mm = np.pad(mm, ((0, 0), (0, args.win - mm.shape[1]), (0, 0))); yy = np.pad(yy, (0, args.win - len(yy)), constant_values=-100)
-                    xs.append(mm.astype(np.float32)); ys.append(yy)
+                    xs.append(mm); ys.append(yy)
                 xb = torch.tensor(np.stack(xs), device=dev); yb = torch.tensor(np.stack(ys), device=dev)
                 with torch.autocast("cuda", dtype=torch.bfloat16): lgb = head(xb)
                 msk = yb != -100; lc = args.ce_weight * soft_ce(lgb[msk], yb[msk])
