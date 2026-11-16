@@ -48,23 +48,27 @@ def request(rng=None, lang=None):
     return rng.choice(REQUESTS[L])
 
 
-def build(meta, lines, dur, rng=None, p_field=0.0, p_ts=0.0, p_lyr_text=0.0, max_chars=6000, req=None):
-    """meta: dict (title, artists, album, lang, is_live); lines: [(t0 seconds relative to the audio start, text)] in order;
-    dur: seconds; req: request text (None: random in training, "Make a song." otherwise).
+def build(meta, lines, dur, rng=None, p_field=0.0, p_ts=0.0, p_lyr_text=0.0, max_chars=6000, req=None, marks=(), p_marks=0.0):
+    """meta: dict (title, artists, album, lang, style, is_live); lines: [(t0 seconds relative to the audio start, text)] in
+    order; marks: [(t0, "[verse]")] structural / performance marks, interleaved into the lines with no timestamp (a mark at
+    the same t0 as a line comes first); dur: seconds; req: request text (None: random in training, "Make a song." otherwise).
     rng None = deterministic (keep everything, timestamps iff p_ts < 1)."""
     keep = (lambda p: True) if rng is None else (lambda p: rng.random() >= p)
     one = lambda v: " ".join(str(v).split())                              # no newlines inside a field
     out = ["User: " + one(req if req is not None else request(rng, meta.get("lang")))]
-    for key in ("title", "artists", "album", "lang"):
+    for key in ("title", "artists", "album", "lang", "style"):
         v = one(meta.get(key) or "")
         if v and keep(p_field): out.append(f"{key}: {v}")
     if meta.get("is_live") is not None and keep(p_field): out.append(f"is_live: {'true' if meta['is_live'] else 'false'}")
+    if meta.get("instrumental") and keep(p_field): out.append("instrumental: true")                # no vocals (cursor END)
     if dur and keep(p_field): out.append(f"dur: {dur:.1f}")
     if lines and keep(p_lyr_text):
         with_ts = (p_ts < 1) if rng is None else rng.random() >= p_ts
+        mk = [] if (not marks or not keep(p_marks)) else [(t, 0, one(x)) for t, x in marks]
+        rows = sorted(mk + [(t, 1, one(x)) for t, x in lines], key=lambda r: (r[0], r[1]))
         out.append("lines:"); n = sum(len(x) + 1 for x in out)
-        for t0, text in lines:
-            row = f"{ts(t0)} {one(text)}" if with_ts else one(text)
+        for t0, is_line, text in rows:
+            row = (f"{ts(t0)} {text}" if with_ts else text) if is_line else text
             if n + len(row) > max_chars: break
             out.append(row); n += len(row) + 1
     return "\n".join(out) + "\n\n" + THINK
