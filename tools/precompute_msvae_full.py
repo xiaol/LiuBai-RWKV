@@ -5,6 +5,8 @@ with prompt and lyrics"). Reads the clean index (tools/build_clean_index.py), wr
 rows   : phase "lyric" = lyric_{dev,test,train}.jsonl (timed lines), phase "audio" = audio_{dev,test,train}.jsonl rows that are
          not in the lyric phase (instrumental / no or untimed lyrics). Order = md5(id), so any prefix of shards is a uniform
          random sample (training can start on a partial cache). Rank r of W takes every W-th row.
+         --rows FILE: any other jsonl of complete rows instead of the clean index (--phase names the output dir), used for
+         suno94k (tools/ingest_suno94k.py): the row carries its own meta, incl. "style" (the caption) and "marks".
 latent : vae/msvae.py MSVAE posterior mean over the whole song, 25 Hz x 64, fp16 (bf16 autocast), 24 kHz stereo input
          (mono duplicated). Songs are padded to a multiple of 8 frames (0.32 s) like tools/precompute_latents.py.
 letters: vae/align_letters.py LetterAligner at 25 Hz over the whole song (MMS emissions in 30 s pieces with 3 s margins), the
@@ -31,6 +33,7 @@ from vae.align_letters import LetterAligner  # noqa: E402
 PL.RATE = MSVAE.rate                                                  # song_lines frames at 25 Hz
 CLEAN = ROOT / "data/real_corpus/clean"
 META_KEYS = ("title", "artists", "album", "is_live", "flags", "source", "lyric_kind", "sr", "lang", "split")
+ROW_META_KEYS = META_KEYS + ("style", "marks", "model", "fa_score")     # --rows: the row is its own meta (suno94k)
 
 
 def read_audio(path):
@@ -90,9 +93,23 @@ class Rows:
         h, sp, off = s.keys[k]; f = s.fh[sp]; f.seek(off); r = json.loads(f.readline()); r["split"] = sp; r["md5"] = h; return r
 
 
+class RowsFile(Rows):
+    """--rows: one jsonl of complete rows (its own split field), same md5 order / rank split as Rows"""
+    def __init__(s, path, rank, world, skip):
+        s.fh, keys, seen = {"_": open(path, "rb")}, [], set(skip); off = 0
+        for l in s.fh["_"]:
+            i = rid(l.decode("utf-8", "replace")); h = hashlib.md5(i.encode()).hexdigest()
+            if int(h, 16) % world == rank and i not in seen: seen.add(i); keys.append((h, "_", off))
+            off += len(l)
+        keys.sort(); s.keys = keys
+    def __getitem__(s, k):
+        h, _, off = s.keys[k]; f = s.fh["_"]; f.seek(off); r = json.loads(f.readline()); r["md5"] = h; return r
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--phase", choices=("lyric", "audio"), required=True)
+    ap.add_argument("--phase", required=True, help="lyric / audio (clean index), or any name when --rows is given")
+    ap.add_argument("--rows", default="", help="jsonl of complete rows instead of the clean index (tools/ingest_suno94k.py)")
     ap.add_argument("--splits", default="dev,test,train")
     ap.add_argument("--out", default="/models/rwkv-music/data/lat_msvae_full")
     ap.add_argument("--rank", type=int, default=0); ap.add_argument("--world", type=int, default=1)
@@ -105,20 +122,25 @@ def main():
     for p in sorted(out.glob("r*_*.meta.jsonl")):
         with open(p, encoding="utf-8") as f: done.update(json.loads(l)["id"] for l in f)      # meta lines: id is not the first key
         if p.name.startswith(f"r{args.rank}_"): k0 = max(k0, int(p.name.split("_")[1].split(".")[0]) + 1)
-    t0 = time.time(); rows = Rows(args.phase, args.splits.split(","), args.rank, args.world, done)
+    t0 = time.time()
+    rows = (RowsFile(args.rows, args.rank, args.world, done) if args.rows else
+            Rows(args.phase, args.splits.split(","), args.rank, args.world, done))
     print(f"rank {args.rank} phase {args.phase}: {len(rows)} rows to do ({time.time() - t0:.0f}s), {len(done)} done by all ranks", flush=True)
     if args.rank == 0:
         json.dump(dict(vars(args), vae="msvae", sr=MSVAE.sr, hop=MSVAE.hop, rate=MSVAE.rate, grid_frames=8,
                        order="md5(id), rank = md5 mod world", letters="MMS LetterAligner at 25 Hz"), open(Path(args.out) / f"meta_{args.phase}.json", "w"), indent=1)
     mine, paths, want = [], [], set()                                      # duration filter needs the row: one pass, keep offsets only
+    meta_all = {}
     for k in range(len(rows)):
         r = rows[k]
-        if r.get("duration", 0) <= args.max_dur: mine.append(k); paths.append(r["audio_path"]); want.add(r["id"])
+        if r.get("duration", 0) <= args.max_dur:
+            mine.append(k); paths.append(r["audio_path"]); want.add(r["id"])
+            if args.rows: meta_all[r["id"]] = {k2: r.get(k2) for k2 in ROW_META_KEYS if k2 in r}   # the row is its own meta
         if args.limit and len(mine) >= args.limit: break
-    meta_all = {}
-    with open(CLEAN / "index.jsonl", encoding="utf-8") as f:              # title / artists / album / flags ... by id
-        for l in f:
-            if rid(l) in want: r = json.loads(l); meta_all[r["id"]] = {k: r.get(k) for k in META_KEYS if k in r}
+    if not args.rows:
+        with open(CLEAN / "index.jsonl", encoding="utf-8") as f:          # title / artists / album / flags ... by id
+            for l in f:
+                if rid(l) in want: r = json.loads(l); meta_all[r["id"]] = {k: r.get(k) for k in META_KEYS if k in r}
     del want, done; gc.collect()
     print(f"rank {args.rank}: {len(mine)} songs to do, shards from {k0}", flush=True)
     V = MSVAE(dev, bs=args.bs, amp=True); LA = LetterAligner(dev, sr=MSVAE.sr, rate=MSVAE.rate); grid = MSVAE.hop * 8

@@ -3,7 +3,8 @@
 MSVAE latents block by block (0.32 s) -> 48 kHz stereo. No audio prompt.
 
 inputs : either one song from flags (--lyrics FILE: .lrc "[mm:ss.xx] text" lines or plain text, one sung line per line;
-         --title --artist --album --lang ISO-639-3 --live; --dur seconds, default last timestamp + 20 s or 30 s + 3 s/line)
+         --title --artist --album --lang ISO-639-3 --live --style "dream pop, female vocals, slow" (Suno-style tag line,
+         learned from suno94k); --dur seconds, default last timestamp + 20 s or 30 s + 3 s/line)
          or --dev N: the first N held-out dev songs of the precomputed shards (their metadata + timed lyrics, length capped
          at --max-sec), for listening tests. --no-ts drops the timestamps (prompt without times, free cursor timing).
 lyrics : romanised letters (vae.data) per line, lines joined by a space = the training cursor string. With timestamps the
@@ -67,7 +68,10 @@ def dev_songs(data, n, max_sec, min_lines=4):
 
 def song_entry(m, max_sec):
     dur = min(m["dur"], max_sec); L = [l for l in m["lines"] if l["t0"] < dur - 2]
-    return dict(meta=m, lines=[(l["t0"], l["text"]) for l in L], t1=[min(l.get("t1") or l["t0"] + 5, dur) for l in L], dur=dur, name=m["id"])
+    return dict(meta=m, lines=[(l["t0"], l["text"]) for l in L],          # cleaned text: letters() builds the cursor from it
+                plines=[(l["t0"], l.get("prompt") or l["text"]) for l in L],   # as training: suno94k keeps "... [ad-lib]"
+                marks=[(t, x) for t, x in (m.get("marks") or []) if t < dur],  # suno94k [verse] / [guitar solo]
+                t1=[min(l.get("t1") or l["t0"] + 5, dur) for l in L], dur=dur, name=m["id"])
 
 
 def test_songs(path, max_sec):
@@ -76,6 +80,32 @@ def test_songs(path, max_sec):
         with open(e["shard"] + ".meta.jsonl", encoding="utf-8") as f:
             m = json.loads(next(l for k, l in enumerate(f) if k == e["j"]))
         assert m["id"] == e["id"], (e, m["id"]); s = song_entry(m, max_sec); s.update(shard=e["shard"], j=e["j"]); out.append(s)
+    return out
+
+
+WSB_MANIFEST = "/models/rwkv-music/data/wsb/WildSongBench/benchmark/reproduction_manifest.jsonl"
+WSB_LANG = {"zh": "cmn", "en": "eng"}
+
+
+def wsb_songs(path, idx, sec_per_line, max_sec, style_field=False):
+    """WildSongBench prompts (benchmark/reproduction_manifest.jsonl: style) -> untimed songs. The sung lines are the frozen
+    WSB `reference_lyrics` (wsb_metrics/data/evaluation_targets.jsonl = exactly what PER is scored against: section tags,
+    emoji and stage directions removed, bracketed backing vocals kept as text); YuE2 itself gets the raw lyrics with tags,
+    our cursor model has no use for tags. The style text becomes the chat request (honest zero-shot conditioning for a
+    checkpoint trained before suno94k, which had no style field) or, with --wsb-style-field, the prompt's style: field,
+    which is what a suno94k-trained checkpoint saw. lang from the WSB target, length = sec_per_line per line + 20 s,
+    capped at max_sec."""
+    T = {r["prompt_index"]: r for r in map(json.loads, open("/models/rwkv-music/evalers/wsb_metrics/data/evaluation_targets.jsonl", encoding="utf-8"))}
+    out = []
+    for r in map(json.loads, open(path, encoding="utf-8")):
+        i = r["prompt_index"]
+        if idx and i not in idx: continue
+        lines = [(None, x.strip()) for x in T[i]["reference_lyrics"].splitlines() if x.strip()]
+        dur = min(max_sec, 20.0 + sec_per_line * len(lines))
+        style = " ".join(r["style"].split())
+        meta = dict(lang=WSB_LANG.get(T[i]["lang"], ""), style=style if style_field else "")
+        out.append(dict(meta=meta, lines=lines, t1=[None] * len(lines), dur=dur, name=f"wsb{i:03d}", wsb=i,
+                        request=None if style_field else style))
     return out
 
 
@@ -89,7 +119,8 @@ def prompt_ids(prompt, max_tok):
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("--ckpt", default=""); ap.add_argument("--out", required=True)
     ap.add_argument("--lyrics", default=""); ap.add_argument("--title", default=""); ap.add_argument("--artist", default="")
-    ap.add_argument("--album", default=""); ap.add_argument("--lang", default=""); ap.add_argument("--live", action="store_true")
+    ap.add_argument("--album", default=""); ap.add_argument("--lang", default=""); ap.add_argument("--live", action="store_true"); ap.add_argument("--instrumental", action="store_true", help="no vocals (prompt instrumental: true, no lyrics)")
+    ap.add_argument("--style", default="", help="style caption, Suno tag-line style: 'dream pop, female vocals, slow, warm'")
     ap.add_argument("--dur", type=float, default=0.0)
     ap.add_argument("--request", default="Make a song.", help="user request text, any language / wording (chat template User turn)")
     ap.add_argument("--dev", type=int, default=0); ap.add_argument("--data", default="/models/rwkv-music/data/lat_msvae_full/lyric")
@@ -101,23 +132,33 @@ def main():
     ap.add_argument("--part", type=int, default=0); ap.add_argument("--parts", type=int, default=1)
     ap.add_argument("--recon", action="store_true", help="with --test/--dev: decode the songs' true latents (no LM)")
     ap.add_argument("--no-graph", action="store_true")
+    ap.add_argument("--wsb", default="", help="WildSongBench prompts: 'all' or comma list of prompt indices (0-191); songs carry "
+                    "`wsb` for tools/wsb/score.py. Seed per WSB candidate: use --seed 831001 / 831019 for candidates 0 / 1")
+    ap.add_argument("--wsb-manifest", default=WSB_MANIFEST); ap.add_argument("--wsb-sec-per-line", type=float, default=4.0)
+    ap.add_argument("--wsb-style-field", action="store_true", help="put the WSB style text in the prompt's style: field "
+                    "instead of the chat request (only for a checkpoint trained with suno94k, which has that field)")
     args = ap.parse_args(); dev = "cuda"; out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
     torch.set_grad_enabled(False)
 
-    if args.test: songs = test_songs(args.test, args.max_sec)
+    if args.wsb:
+        idx = set() if args.wsb == "all" else {int(x) for x in args.wsb.split(",")}
+        songs = wsb_songs(args.wsb_manifest, idx, args.wsb_sec_per_line, args.max_sec, args.wsb_style_field)
+    elif args.test: songs = test_songs(args.test, args.max_sec)
     elif args.dev: songs = dev_songs(args.data, args.dev, args.max_sec)
     else:
-        lines = read_lyrics(args.lyrics) if args.lyrics else []
+        lines = read_lyrics(args.lyrics) if args.lyrics and not args.instrumental else []
         tl = [t for t, _ in lines if t is not None]
         dur = args.dur or ((max(tl) + 20) if tl else 30 + 3 * len(lines))
-        meta = dict(title=args.title, artists=args.artist, album=args.album, lang=args.lang, is_live=args.live)
+        meta = dict(title=args.title, artists=args.artist, album=args.album, lang=args.lang, style=args.style,
+                    is_live=args.live, instrumental=args.instrumental)
         songs = [dict(meta=meta, lines=lines, t1=[None] * len(lines), dur=dur, name=re.sub(r"\W+", "_", args.title or "song").strip("_")[:40] or "song")]
     for k, s in enumerate(songs): s["k"] = k
     songs = songs[args.part::args.parts]; tag = f".part{args.part}" if args.parts > 1 else ""
     for s in songs:
         timed = not args.no_ts and all(t is not None for t, _ in s["lines"]) and bool(s["lines"])
         s["timed"] = timed
-        s["prompt"] = SP.build(s["meta"], [(t or 0.0, x) for t, x in s["lines"]], s["dur"], None, p_ts=0.0 if timed else 1.0, req=args.request)
+        s["prompt"] = SP.build(s["meta"], [(t or 0.0, x) for t, x in (s.get("plines") or s["lines"])], s["dur"], None,
+                               p_ts=0.0 if timed else 1.0, req=s.get("request") or args.request, marks=s.get("marks") or ())
         s["ids"], s["lstart"] = letters(s["lines"]); s["NB"] = int(s["dur"] * RATE) // BLK
     print(f"{len(songs)} songs, longest {max(s['dur'] for s in songs):.0f} s", flush=True)
     if args.recon: return recon(songs, out, tag, args)
@@ -132,8 +173,10 @@ def main():
     t0 = time.time()
     with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
         caches = [M.cache_init(1, dev, torch.tensor([prompt_ids(s["prompt"], ta.get("max_tok", 1536))], device=dev) % vocab) for s in songs]
-        nullc = M.cache_init(1, dev, torch.tensor([SP.encode(SP.null_prompt(args.request))], device=dev) % vocab)
-        cache = [{k: torch.cat([c[l][k] for c in caches] + [nullc[l][k]] * R) for k in nullc[l]} for l in range(len(nullc))]
+        reqs = [s.get("request") or args.request for s in songs]               # CFG null = the song's own request (as in training)
+        nulls = {q: M.cache_init(1, dev, torch.tensor([SP.encode(SP.null_prompt(q))], device=dev) % vocab) for q in dict.fromkeys(reqs)}
+        nullc = [nulls[q] for q in reqs]
+        cache = [{k: torch.cat([c[l][k] for c in caches] + [n[l][k] for n in nullc]) for k in caches[0][l]} for l in range(len(caches[0]))]
     print(f"prompts cached ({time.time() - t0:.0f}s), generating {NB} blocks x {args.steps} steps, cfg {args.cfg}", flush=True)
     z = torch.zeros(R, NB, D, device=dev); cs = np.zeros(R, np.int64); adv = np.zeros(R, np.int64)
     nullw = torch.full((R, W), NULL, dtype=torch.long, device=dev); nulla = torch.full((R,), M.max_adv, dtype=torch.long, device=dev)
@@ -181,7 +224,7 @@ def write_songs(songs, zs, out, tag, args, step, t0):
         y = V.decode(zz)[0].float().cpu().numpy().T
         stem = f"{s['k']:03d}_{s['name']}"; s["file"] = stem + ".flac"
         sf.write(out / f"{stem}.flac", np.clip(y, -1, 1), V.out_sr, subtype="PCM_16"); (out / f"{stem}.txt").write_text(s["prompt"], encoding="utf-8")
-    keep = ("k", "name", "file", "dur", "timed", "letters", "adv", "prompt")
+    keep = ("k", "name", "file", "dur", "timed", "letters", "adv", "prompt", "wsb")
     json.dump(dict(args=vars(args), ckpt_step=step, songs=[{**{k: s[k] for k in keep if k in s}, "lang": s["meta"].get("lang"),
                "title": s["meta"].get("title"), "artists": s["meta"].get("artists"),
                "lines": [dict(t0=t, t1=t1, text=x) for (t, x), t1 in zip(s["lines"], s["t1"])]} for s in songs]),

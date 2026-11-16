@@ -4,8 +4,12 @@
 model : vae/gated_rwkv7.LiuBaiH, full-rank NAR deltas (--lora 0), blk 8 (0.32 s at 25 Hz), text prefix = vae/song_prompt.py
         (RWKV world tokens: title / artist / album / language / live / length / lyrics with or without timestamps).
         Init from an exported LiuBai-H checkpoint (--init-ckpt, default the MSVAE full-rank 20k EMA) incl. its lat_m / lat_s.
-data  : tools/precompute_msvae_full.py shards (<data>/r*_*.npz + .meta.jsonl, md5 order, split field), train split only,
-        songs with >= --min-lines timed lines. One song per GPU per step: the whole song, or a random --max-sec window of
+data  : tools/precompute_msvae_full.py shards (<data>/r*_*.npz + .meta.jsonl, md5 order, split field) of --data (timed lyrics),
+        --data-extra (audio phase: instrumental / untimed / unknown) and --data-suno (suno94k, the only songs with a
+        "style:" caption and [verse] / [guitar solo] marks; user 2026-11-17: that caption style is the target and should
+        generalise to the uncaptioned real songs), train split only, all songs, without replacement
+        (Songs); song_kind: lyric (>= --min-lines timed lines), inst (no vocals: cursor END, 'instrumental: true'), unk
+        (vocals unknown: NULL cursor, prompt without lines). One song per GPU per step: the whole song, or a random --max-sec window of
         longer ones (prompt = the lines starting inside it, times relative to it, Length = window length). Lines cut by a
         window edge carry no letters (crop_letters mask). Letter timing: MMS from the shards, replaced by NetEase YRC word timing (tools/yrc.py) on matched lines of the ~144k songs that have it (--yrc).
 loss  : rectified flow on --nar random blocks of the song x --K noisy copies (read-only F rows; the A stream runs over the
@@ -45,15 +49,25 @@ def shard_files(root):
 def prompt_ids(meta, c0, F_, rng, a, null):
     if null: return SP.encode(SP.null_prompt(rng=rng, lang=meta.get("lang")))
     t0, t1 = c0 / RATE, (c0 + F_) / RATE
-    lines = [(l["t0"] - t0, l["text"]) for l in meta.get("lines") or [] if t0 <= l["t0"] < t1]
-    ids = SP.encode(SP.build(meta, lines, F_ / RATE, rng, a.p_field, a.p_ts, a.p_lyr_text))
+    lines = [(l["t0"] - t0, l.get("prompt") or l["text"]) for l in meta.get("lines") or [] if t0 <= l["t0"] < t1]
+    marks = [(m[0] - t0, m[1]) for m in meta.get("marks") or [] if t0 <= m[0] < t1]   # suno94k [verse] / [guitar solo]
+    ids = SP.encode(SP.build(meta, lines, F_ / RATE, rng, a.p_field, a.p_ts, a.p_lyr_text, marks=marks, p_marks=a.p_marks))
     if len(ids) > a.max_tok: tail = SP.encode("\n\n" + SP.THINK); ids = ids[:a.max_tok - len(tail)] + tail      # very long lyrics: cut, keep the turn end
     return ids
 
 
+def song_kind(meta, n_lines, a):
+    """lyric = >= min_lines timed lines (letters + cursor); inst = no vocals (NetEase 'instrumental' or a karaoke / 伴奏 title):
+    empty letter string = cursor at END all song, prompt 'instrumental: true'; unk = vocals unknown / lyrics untimed or
+    rejected: NULL cursor (as the CFG null), prompt without lines, no advance loss"""
+    if n_lines >= a.min_lines: return "lyric"
+    return "inst" if meta.get("lyric_kind") == "instrumental" or "acc" in (meta.get("flags") or []) else "unk"
+
+
 def make_song(rng, d, meta, j, a, train=True):
     lat, ids, st, tab = song(d, j); T = len(lat) // GRID * GRID; Fm = int(a.max_sec * RATE) // GRID * GRID
-    yp = yrc_map(a.yrc).get(meta["id"]) if a.yrc else None
+    kind = song_kind(meta, len(tab), a)
+    yp = yrc_map(a.yrc).get(meta["id"]) if a.yrc and kind == "lyric" else None
     if yp and len(tab):                                                  # YRC word timing replaces MMS on the lines it matches
         import yrc
         try: st, _ = yrc.overlay_starts(ids, st, tab, yrc.parse(yp), RATE)
@@ -61,30 +75,66 @@ def make_song(rng, d, meta, j, a, train=True):
     if T < 4 * GRID: return None
     F_ = min(T, Fm); c0 = int(rng.integers(0, (T - F_) // GRID + 1)) * GRID if train else 0
     null = train and rng.random() < a.p_null
+    if kind != "lyric": meta = dict(meta, lines=[], instrumental=kind == "inst")
     pr = prompt_ids(meta, c0, F_, random.Random(int(rng.integers(1 << 30))) if train else None, a, null and train)
-    return lat[c0:c0 + F_].astype(np.float32), crop_letters(ids, st, tab, c0, F_), np.asarray(pr, np.int64), null
+    al = crop_letters(ids, st, tab, c0, F_) if kind == "lyric" else ([], np.zeros(0), np.ones(F_, bool))
+    return lat[c0:c0 + F_].astype(np.float32), al, np.asarray(pr, np.int64), null or kind == "unk"    # 4th = NULL cursor
 
 
 class Songs(torch.utils.data.IterableDataset):
-    def __init__(s, root, seed, a, per_visit=16):
-        s.root, s.seed, s.a, s.per_visit = root, seed, a, per_visit
+    """train songs of all shards under roots (re-scanned every 50 shard visits: the precompute keeps adding), sampled WITHOUT
+    replacement: every song once before any song twice (user 2026-11-10: train on all ~2.9M songs). Shards are split over
+    the rank x worker streams by crc32(dir/name); a stream picks a shard with p ~ its songs not yet taken this pass, takes
+    up to per_visit of them. Taken songs are appended to <seen_dir>/s{stream}of{n}.txt ('E' = pass reset) so a resume
+    continues the pass (needs the same world size and --workers)."""
+    def __init__(s, roots, seed, a, per_visit=16, seen_dir=None):
+        s.roots, s.seed, s.a, s.per_visit, s.seen_dir = roots, seed, a, per_visit, seen_dir
     def __iter__(s):
-        wi = torch.utils.data.get_worker_info(); rk = dist.get_rank() if dist.is_initialized() else 0
-        rng = np.random.default_rng([s.seed, rk, wi.id if wi else 0]); n = 0
+        import zlib
+        from collections import defaultdict
+        wi = torch.utils.data.get_worker_info(); nw, wid = (wi.num_workers, wi.id) if wi else (1, 0)
+        rk, W = (dist.get_rank(), dist.get_world_size()) if dist.is_initialized() else (0, 1)
+        stream, ns = rk * nw + wid, W * nw
+        rng = np.random.default_rng([s.seed, rk, wid]); n = 0
+        elig, seen, log = {}, defaultdict(set), None                       # key = "<dir>/<shard>" -> eligible j / taken j
+        if s.seen_dir:
+            os.makedirs(s.seen_dir, exist_ok=True); p = os.path.join(s.seen_dir, f"s{stream:03d}of{ns}.txt")
+            if os.path.exists(p):
+                for l in open(p):
+                    if l.startswith("E"): seen.clear()
+                    elif l.strip(): k, j = l.split(); seen[k].add(int(j))
+            log = open(p, "a")
         while True:
-            if n % 50 == 0: files = shard_files(s.root)
-            n += 1; f = files[rng.integers(len(files))]; d = load_shard(f + ".npz")
-            meta = [json.loads(l) for l in open(f + ".meta.jsonl", encoding="utf-8")]; nl = np.diff(d["line_off"])
-            pool = [j for j, m in enumerate(meta) if m.get("split") == "train" and nl[j] >= s.a.min_lines]
+            if n % 50 == 0:
+                allf = {os.path.basename(r.rstrip("/")) + "/" + os.path.basename(f): f for r in s.roots for f in shard_files(r)}
+                mine = {k: f for k, f in allf.items() if zlib.crc32(k.encode()) % ns == stream} or allf
+                keys = sorted(mine)
+            n += 1
+            if not keys: time.sleep(60); n = 0; continue
+            rem = np.array([max(0, (len(elig[k]) if k in elig else 500) - len(seen[k])) for k in keys], np.float64)
+            if rem.sum() == 0:                                             # every available song taken: next pass
+                seen.clear()
+                if log: log.write("E\n"); log.flush()
+                continue
+            k = keys[rng.choice(len(keys), p=rem / rem.sum())]; f = mine[k]; d = load_shard(f + ".npz")
+            meta = [json.loads(l) for l in open(f + ".meta.jsonl", encoding="utf-8")]
+            if k not in elig: elig[k] = [j for j, m in enumerate(meta) if m.get("split") == "train"]
+            pool = [j for j in elig[k] if j not in seen[k]]
             for j in rng.permutation(pool)[:s.per_visit]:
-                x = make_song(rng, d, meta[j], int(j), s.a)
+                j = int(j); seen[k].add(j)
+                if log: log.write(f"{k} {j}\n"); log.flush()
+                x = make_song(rng, d, meta[j], j, s.a)
                 if x is not None: yield x
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
-    ap.add_argument("--data", default="/models/rwkv-music/data/lat_msvae_full/lyric")
+    ap.add_argument("--data", default="/models/rwkv-music/data/lat_msvae_full/lyric", help="timed-lyric shards (also the val songs)")
+    ap.add_argument("--data-extra", default="/models/rwkv-music/data/lat_msvae_full/audio",
+                    help="more shards, here the songs without usable timed lyrics (precompute audio phase); '' = off")
+    ap.add_argument("--data-suno", default="/models/rwkv-music/data/lat_msvae_full/suno",
+                    help="suno94k shards: the only songs with a style caption and section marks; '' = off")
     ap.add_argument("--init-ckpt", default=str(ROOT / "out/liubai_h/msvae_full1/M_ema_s20000.pt"))
     ap.add_argument("--tiny", action="store_true")
     ap.add_argument("--max-sec", type=float, default=300.0); ap.add_argument("--min-lines", type=int, default=4)
@@ -96,6 +146,7 @@ def main():
     ap.add_argument("--adv-w", type=float, default=0.2); ap.add_argument("--ctx-noise", type=float, default=0.3)
     ap.add_argument("--p-null", type=float, default=0.1); ap.add_argument("--p-field", type=float, default=0.3)
     ap.add_argument("--p-ts", type=float, default=0.5); ap.add_argument("--p-lyr-text", type=float, default=0.2)
+    ap.add_argument("--p-marks", type=float, default=0.3, help="drop the suno94k section / performance marks")
     ap.add_argument("--sem-w", type=float, default=3.0); ap.add_argument("--sem", type=int, default=32); ap.add_argument("--sem-off", type=int, default=32)
     ap.add_argument("--seed", type=int, default=0); ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--eval-every", type=int, default=2500); ap.add_argument("--save-every", type=int, default=2500)
@@ -143,7 +194,8 @@ def main():
     opt = torch.optim.AdamW(groups, betas=(0.9, 0.99), weight_decay=0.01)
     ema = {n_: p.detach().clone() for n_, p in M.named_parameters()}
     say(f"LiuBai-H song: {sum(p.numel() for p in M.parameters()) / 1e9:.3f}B params, world {world}, 1 song / GPU, max {args.max_sec:.0f} s, "
-        f"nar {args.nar} blocks x K {args.K}, shards {len(shard_files(args.data))}, init {args.init_ckpt if not args.tiny else 'tiny'}")
+        f"nar {args.nar} blocks x K {args.K}, shards {len(shard_files(args.data))} + {len(shard_files(args.data_extra)) if args.data_extra else 0}"
+        f" + {len(shard_files(args.data_suno)) if args.data_suno else 0} suno, init {args.init_ckpt if not args.tiny else 'tiny'}")
 
     from torch.distributed.checkpoint.state_dict import get_state_dict, set_state_dict
     import torch.distributed.checkpoint as dcp
@@ -234,7 +286,8 @@ def main():
         dist.all_reduce(acc); M.train(); swap_ema(); a = (acc[:6] / acc[6].clamp_min(1)).tolist()
         return dict(fl_own=a[0], gap_swap=a[1] - a[0], gap_null=a[2] - a[0], sem_own=a[3], sgap_swap=a[4] - a[3], sgap_null=a[5] - a[3])
 
-    dl = iter(torch.utils.data.DataLoader(Songs(args.data, args.seed * 1000 + step, args), batch_size=None, num_workers=args.workers,
+    roots = [args.data] + [r for r in (args.data_extra, args.data_suno) if r]   # may not exist yet: shard_files() rescans
+    dl = iter(torch.utils.data.DataLoader(Songs(roots, args.seed * 1000 + step, args, seen_dir=str(out / "seen")), batch_size=None, num_workers=args.workers,
                                           prefetch_factor=4, persistent_workers=True))
     rng = np.random.default_rng([args.seed, rank, step]); t0 = time.time(); accl, n_acc = {}, 0; M.train()
     sched = lambda s_: min(1, s_ / args.warmup) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(s_, args.steps) / args.steps)))
