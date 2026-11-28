@@ -86,9 +86,12 @@ class Songs(torch.utils.data.IterableDataset):
     replacement: every song once before any song twice (user 2026-11-10: train on all ~2.9M songs). Shards are split over
     the rank x worker streams by crc32(dir/name); a stream picks a shard with p ~ its songs not yet taken this pass, takes
     up to per_visit of them. Taken songs are appended to <seen_dir>/s{stream}of{n}.txt ('E' = pass reset) so a resume
-    continues the pass (needs the same world size and --workers)."""
-    def __init__(s, roots, seed, a, per_visit=16, seen_dir=None):
-        s.roots, s.seed, s.a, s.per_visit, s.seen_dir = roots, seed, a, per_visit, seen_dir
+    continues the pass (needs the same world size and --workers).
+    p_group = {root basename: p} gives a group a fixed share of the shard visits (user 2026-11-17: suno94k at 10 %) with its
+    own pass ('E <group>' resets only that group), so its songs repeat while the main pass goes on; without shards of that
+    group in this stream the share falls back to the rest."""
+    def __init__(s, roots, seed, a, per_visit=16, seen_dir=None, p_group=None):
+        s.roots, s.seed, s.a, s.per_visit, s.seen_dir, s.p_group = roots, seed, a, per_visit, seen_dir, p_group or {}
     def __iter__(s):
         import zlib
         from collections import defaultdict
@@ -101,7 +104,11 @@ class Songs(torch.utils.data.IterableDataset):
             os.makedirs(s.seen_dir, exist_ok=True); p = os.path.join(s.seen_dir, f"s{stream:03d}of{ns}.txt")
             if os.path.exists(p):
                 for l in open(p):
-                    if l.startswith("E"): seen.clear()
+                    if l.startswith("E"):
+                        gs = set(l[1:].split())                            # 'E' = all, 'E <group> ...' = those groups only
+                        if not gs: seen.clear()
+                        else:
+                            for k in [k for k in seen if k.split("/")[0] in gs]: del seen[k]
                     elif l.strip(): k, j = l.split(); seen[k].add(int(j))
             log = open(p, "a")
         while True:
@@ -111,12 +118,18 @@ class Songs(torch.utils.data.IterableDataset):
                 keys = sorted(mine)
             n += 1
             if not keys: time.sleep(60); n = 0; continue
-            rem = np.array([max(0, (len(elig[k]) if k in elig else 500) - len(seen[k])) for k in keys], np.float64)
-            if rem.sum() == 0:                                             # every available song taken: next pass
-                seen.clear()
-                if log: log.write("E\n"); log.flush()
+            ks = keys                                                      # fixed-share group (own pass) or the rest
+            if s.p_group:
+                g = next((g for g, p in s.p_group.items() if rng.random() < p), None)
+                gk = [k for k in keys if k.split("/")[0] == g] if g else []
+                ks = gk or [k for k in keys if k.split("/")[0] not in s.p_group] or keys
+            rem = np.array([max(0, (len(elig[k]) if k in elig else 500) - len(seen[k])) for k in ks], np.float64)
+            if rem.sum() == 0:                                             # every available song (of the group) taken: next pass
+                gs = sorted({k.split("/")[0] for k in ks})
+                for k in [k for k in seen if k.split("/")[0] in gs]: del seen[k]
+                if log: log.write(f"E {' '.join(gs)}\n"); log.flush()
                 continue
-            k = keys[rng.choice(len(keys), p=rem / rem.sum())]; f = mine[k]; d = load_shard(f + ".npz")
+            k = ks[rng.choice(len(ks), p=rem / rem.sum())]; f = mine[k]; d = load_shard(f + ".npz")
             meta = [json.loads(l) for l in open(f + ".meta.jsonl", encoding="utf-8")]
             if k not in elig: elig[k] = [j for j, m in enumerate(meta) if m.get("split") == "train"]
             pool = [j for j in elig[k] if j not in seen[k]]
@@ -147,6 +160,8 @@ def main():
     ap.add_argument("--p-null", type=float, default=0.1); ap.add_argument("--p-field", type=float, default=0.3)
     ap.add_argument("--p-ts", type=float, default=0.5); ap.add_argument("--p-lyr-text", type=float, default=0.2)
     ap.add_argument("--p-marks", type=float, default=0.3, help="drop the suno94k section / performance marks")
+    ap.add_argument("--p-suno", type=float, default=0.1, help="fixed share of shard visits from --data-suno (own pass, songs "
+                    "repeat); 0 = suno is just part of the one pass")
     ap.add_argument("--sem-w", type=float, default=3.0); ap.add_argument("--sem", type=int, default=32); ap.add_argument("--sem-off", type=int, default=32)
     ap.add_argument("--seed", type=int, default=0); ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--eval-every", type=int, default=2500); ap.add_argument("--save-every", type=int, default=2500)
@@ -287,7 +302,8 @@ def main():
         return dict(fl_own=a[0], gap_swap=a[1] - a[0], gap_null=a[2] - a[0], sem_own=a[3], sgap_swap=a[4] - a[3], sgap_null=a[5] - a[3])
 
     roots = [args.data] + [r for r in (args.data_extra, args.data_suno) if r]   # may not exist yet: shard_files() rescans
-    dl = iter(torch.utils.data.DataLoader(Songs(roots, args.seed * 1000 + step, args, seen_dir=str(out / "seen")), batch_size=None, num_workers=args.workers,
+    dl = iter(torch.utils.data.DataLoader(Songs(roots, args.seed * 1000 + step, args, seen_dir=str(out / "seen"),
+        p_group={os.path.basename(args.data_suno.rstrip("/")): args.p_suno} if args.data_suno and args.p_suno > 0 else None), batch_size=None, num_workers=args.workers,
                                           prefetch_factor=4, persistent_workers=True))
     rng = np.random.default_rng([args.seed, rank, step]); t0 = time.time(); accl, n_acc = {}, 0; M.train()
     sched = lambda s_: min(1, s_ / args.warmup) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(s_, args.steps) / args.steps)))

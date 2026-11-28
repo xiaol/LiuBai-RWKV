@@ -12,6 +12,7 @@
 #      the audio phase as before.
 # If this script dies between 1 and 4 the audio phase will NOT start by itself: rm logs/precompute_msvae_full.stop and
 # re-run scripts/run_precompute_msvae_full.sh by hand.
+# NOW=1: kill the lyric ranks instead of waiting for the phase to end (relaunch at step 4 resumes them).
 # Stop before the suno phase starts: touch logs/precompute_suno.stop (and rm the precompute stop file).
 # s1 is NOT touched: it only picks the new shards up at its next resume (needs --data-suno, on by default).
 cd /root/x/rwkv-music; mkdir -p logs
@@ -21,6 +22,11 @@ STOP=logs/precompute_msvae_full.stop
 
 [ -f "$ROWS" ] || { echo "$(date '+%F %T') no rows file $ROWS (run tools/ingest_suno94k.py)"; exit 1; }
 touch $STOP; echo "$(date '+%F %T') stop file set: the runner will not start the audio phase"
+if [ "${NOW:-0}" = 1 ]; then                       # user 2026-11-17: pause the lyric phase now (resumable: atomic shards,
+  echo "$(date '+%F %T') NOW=1: stopping the lyric phase"   # the shard in progress per rank is redone on relaunch)
+  pkill -f run_precompute_msvae_full.sh; sleep 2; pkill -f 'precompute_msvae_full.py --phase lyric'
+  sleep 60; pkill -9 -f 'precompute_msvae_full.py --phase lyric'
+fi
 while pgrep -f 'precompute_msvae_full.py --phase lyric' > /dev/null; do sleep 300; done
 while pgrep -f run_precompute_msvae_full.sh > /dev/null; do sleep 60; done
 echo "$(date '+%F %T') lyric phase done"
