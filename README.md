@@ -23,22 +23,11 @@ The run has continued since then (see [Status](#status)).
 
 ## How it works
 
-```
-prompt (RWKV world-vocab text, g1 chat template)
-  User: Make a song.            title / artists / album / lang / style / is_live / dur
-  lines: [00:10.4] first line   (timed, untimed or absent; [verse]-style marks on suno94k songs)
-  Assistant: <think></think>
-        │
-        ▼
-RWKV-7 3B backbone (g1k-3b, 32 × 2560, pretrained text LM) ─── A stream: one token per 0.32 s block,
-        │                                                       causal, = previous clean block + lyric-cursor window
-        │  WKV state S (fixed size, no KV cache)
-        ▼
-flow expert (F rows) ── reads S in every layer, never writes it; full-rank deltas on r/o/FFN (+2.1 B) + adaLN(t)
-        │                rectified flow on the 8 noisy frames of the block, CFG against the null prompt
-        ▼
-MSVAE latents (25 Hz × 64: 32 compositional + 32 linguistic dims) ──► MSVAE decoder ──► 48 kHz stereo
-```
+![Song generation in two views. Autoregressive updates carry song history across blocks. Within each block, eight flow frames read the same recurrent state and exchange features through bidirectional token shift.](docs/figures/song_recurrence.svg)
+
+**Figure 1.** The 32-layer RWKV-7 backbone reads the text prompt, then processes one token per completed block.
+Its flow expert uses full-rank weight deltas and flow-time conditioning to generate eight 25 Hz MSVAE frames per block.
+The MSVAE decoder renders the resulting latent sequence as 48 kHz stereo audio. [Vector PDF](docs/figures/song_recurrence.pdf)
 
 - **Song history across blocks.** The autoregressive path (A rows) processes the text prompt, then updates each layer's
   fixed-size WKV state once per 320 ms block. Each update uses the previous completed block and the current lyric window.
