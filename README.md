@@ -40,10 +40,15 @@ flow expert (F rows) ── reads S in every layer, never writes it; full-rank d
 MSVAE latents (25 Hz × 64: 32 compositional + 32 linguistic dims) ──► MSVAE decoder ──► 48 kHz stereo
 ```
 
-- **One model, two row types** (`vae/gated_rwkv7.py`, `LiuBaiH`). The A rows run the official RWKV-7 x070 block over the text
-  prefix and the clean audio blocks. Its WKV state is the only memory of the song. The F rows are noisy frames at flow time t.
-  For them the WKV update is disabled (decay 1, k = 0), so they read the state with their own receptance and cannot change it.
-  The deltas are zero-initialised, so at step 0 an F row is exactly the pretrained 3B.
+- **Song history across blocks.** The autoregressive path (A rows) processes the text prompt, then updates each layer's
+  fixed-size WKV state once per 320 ms block. Each update uses the previous completed block and the current lyric window.
+  The flow expert (F rows) reads this history while refining the next eight latent frames. Each frame queries the state
+  with its own receptance. Setting retention to 1 and both the write key and erase gate to 0 keeps the state fixed
+  throughout refinement. The finished block becomes the input to the next autoregressive update.
+- **Frame interaction within a block.** Bidirectional token shift lets each noisy frame mix features from its immediate
+  neighbors. Stacking shifts across 32 layers gives every frame a path to all seven others in the block. The flow expert
+  can therefore coordinate frames locally without making a writable copy of song history for each block. Its trainable
+  weight deltas start at zero, so it inherits the pretrained backbone projections. [RWKV-7 implementation](vae/gated_rwkv7.py)
 - **Lyric cursor.** Each block's A token carries a window of romanised letters around the cursor. An advance head predicts how
   far the cursor moves per block, trained on MMS forced alignment and on NetEase YRC word timings where available. At inference,
   timestamps in the prompt gate the cursor: it cannot enter a line before that line's start time.
@@ -51,7 +56,7 @@ MSVAE latents (25 Hz × 64: 32 compositional + 32 linguistic dims) ──► MSV
   the linguistic half (dims 32–63) ×3. Our own RWKV-VAE (v4/v5, `vae/`, [`docs/VAE_PLAN.md`](docs/VAE_PLAN.md)) came first and was
   replaced by MSVAE after the gate-20 round trip (WER 0.443 vs 0.460) and listening tests.
 - **Training** (`vae/train_liubai_song.py`, FSDP2 on 4 × A100-40GB). One whole song (or a random ≤ 300 s window) per GPU per step.
-  The loss is flow on 192 random blocks × 2 noise draws, plus the cursor-advance CE. Prompt fields, timestamps and lyric text are
+  The loss is flow on 192 random blocks × 2 noise draws, plus 0.2 × cursor-advance cross-entropy. Prompt fields, timestamps and lyric text are
   dropped at random, and with p 0.1 the whole prompt is nulled for CFG. Songs are sampled **without replacement** over the whole
   corpus. suno94k has a fixed 10 % share with its own repeating pass.
 - **Generation** (`tools/gen_song.py`). An incremental sampler with a CUDA-graph velocity step, 24 Euler steps per block, and
