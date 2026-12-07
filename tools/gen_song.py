@@ -160,7 +160,7 @@ def main():
     ap.add_argument("--fade", type=float, default=4.0, help="s of cosine fade-out on the decoded audio of songs whose length "
                     "--auto-dur set (its stop or the --max-sec cap); 0 = hard cut. Also applied by --decode-latents (from gen*.json)")
     ap.add_argument("--no-prompt-ts", action="store_true", help="drop timestamps from the prompt text only; the cursor still follows them")
-    ap.add_argument("--cfg", type=float, default=3.0); ap.add_argument("--steps", type=int, default=24)
+    ap.add_argument("--cfg", type=float, default=1.0); ap.add_argument("--steps", type=int, default=24)
     ap.add_argument("--cfg1-skip-null", action="store_true", help="with --cfg 1: drop the (cancelled) null rows, batch R not 2R. "
                     "No speedup for a few songs (bandwidth-bound: batch 1-8 cost the same); helps at ~16+ songs. bf16 batch-size "
                     "drift changes the sampled cursor, so the same seed gives a different song than without the flag")
