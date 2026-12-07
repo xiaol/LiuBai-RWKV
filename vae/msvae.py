@@ -14,7 +14,11 @@ import torch
 import torch.nn.functional as F
 
 ROOT = Path(__file__).resolve().parents[1]
-CODE, CKPT, MUQ = "/models/msvae/code", "/models/msvae/weights/model.pt", "/models/msvae/muq"
+# MSVAE release dir (code/ weights/model.pt muq/): $MSVAE_DIR, else <repo>/../msvae (a checkout next to the release), else
+# the server's /models/msvae
+_DIR = os.environ.get("MSVAE_DIR") or next((str(d) for d in (Path(__file__).resolve().parents[2] / "msvae", "/models/msvae")
+                                            if os.path.isdir(d)), "/models/msvae")
+CODE, CKPT, MUQ = f"{_DIR}/code", f"{_DIR}/weights/model.pt", f"{_DIR}/muq"
 
 
 def _windows(T, chunk, overlap):
