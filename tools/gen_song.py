@@ -33,17 +33,22 @@ from vae import song_prompt as SP  # noqa: E402
 from vae.graph_step import GraphedVelocity  # noqa: E402
 
 RATE, BLK = 25.0, 8
-LRC = re.compile(r"^\s*\[(\d+):(\d+(?:\.\d+)?)\]\s*(.*)$")
+LRC = re.compile(r"\[(\d+):(\d+)(?:[.:](\d+))?\]")
 
 
 def read_lyrics(path):
-    """-> [(t0 or None, text)]"""
+    """-> [(t0 or None, text)]. LRC: [mm:ss.xx] / [mm:ss:xx] / [mm:ss]; a line with several stamps ([00:10.00][01:20.00] chorus)
+    is repeated at each; timed lines are sorted by time. Tag lines ([ti:...], [verse]) are skipped."""
     out = []
     for l in open(path, encoding="utf-8"):
-        m = LRC.match(l)
-        if m: out.append((int(m.group(1)) * 60 + float(m.group(2)), m.group(3).strip()))
-        elif l.strip() and not l.strip().startswith("["): out.append((None, l.strip()))
-    return [(t, x) for t, x in out if x]
+        l = l.strip(); tl = []
+        while (m := LRC.match(l)):
+            tl.append(int(m.group(1)) * 60 + int(m.group(2)) + (float("0." + m.group(3)) if m.group(3) else 0.0)); l = l[m.end():].strip()
+        if tl: out += [(t, l) for t in tl]
+        elif l and not l.startswith("["): out.append((None, l))
+    out = [(t, x) for t, x in out if x]
+    if out and all(t is not None for t, _ in out): out.sort(key=lambda r: r[0])
+    return out
 
 
 def letters(lines):
@@ -63,7 +68,6 @@ def dev_songs(data, n, max_sec, min_lines=4):
     for p in sorted(glob.glob(f"{data}/r*_*[0-9].meta.jsonl")):
         for m in map(json.loads, open(p, encoding="utf-8")):
             if m.get("split") == "dev" and len(m.get("lines") or []) >= min_lines:
-                dur = min(m["dur"], max_sec)
                 out.append(song_entry(m, max_sec))
                 if len(out) >= n: return out
     return out
@@ -128,7 +132,11 @@ def main():
     ap.add_argument("--request", default="Make a song.", help="user request text, any language / wording (chat template User turn)")
     ap.add_argument("--dev", type=int, default=0); ap.add_argument("--data", default="/models/rwkv-music/data/lat_msvae_full/lyric")
     ap.add_argument("--max-sec", type=float, default=300.0); ap.add_argument("--no-ts", action="store_true")
+    ap.add_argument("--no-prompt-ts", action="store_true", help="drop timestamps from the prompt text only; the cursor still follows them")
     ap.add_argument("--cfg", type=float, default=3.0); ap.add_argument("--steps", type=int, default=24)
+    ap.add_argument("--cfg1-skip-null", action="store_true", help="with --cfg 1: drop the (cancelled) null rows, batch R not 2R. "
+                    "No speedup for a few songs (bandwidth-bound: batch 1-8 cost the same); helps at ~16+ songs. bf16 batch-size "
+                    "drift changes the sampled cursor, so the same seed gives a different song than without the flag")
     ap.add_argument("--adv-temp", type=float, default=1.0); ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--lead", type=float, default=0.16, help="s before a line's timestamp at which the cursor may enter it")
     ap.add_argument("--test", default="", help="fixed song list json (id, shard, j), e.g. data/song_test16.json")
@@ -142,8 +150,11 @@ def main():
     ap.add_argument("--wsb-manifest", default=WSB_MANIFEST); ap.add_argument("--wsb-sec-per-line", type=float, default=4.0)
     ap.add_argument("--wsb-style-field", action="store_true", help="put the WSB style text in the prompt's style: field "
                     "instead of the chat request (only for a checkpoint trained with suno94k, which has that field)")
+    ap.add_argument("--decode-latents", action="store_true", help="only decode the <out>/*.lat.npy of an earlier run to .flac")
     args = ap.parse_args(); dev = "cuda"; out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
     torch.set_grad_enabled(False)
+    if args.decode_latents:
+        return decode_latents(out, sorted(p.name[:-len(".lat.npy")] for p in out.glob("*.lat.npy")))
 
     if args.wsb:
         idx = set() if args.wsb == "all" else {int(x) for x in args.wsb.split(",")}
@@ -155,7 +166,8 @@ def main():
         tl = [t for t, _ in lines if t is not None]
         dur = args.dur or ((max(tl) + 20) if tl else 30 + 3 * len(lines))
         meta = dict(title=args.title, artists=args.artist, album=args.album, lang=args.lang, style=args.style,
-                    is_live=args.live, instrumental=args.instrumental)
+                    is_live=True if args.live else None,     # not "false": suno94k (the only songs with style:) never has is_live
+                    instrumental=args.instrumental)
         songs = [dict(meta=meta, lines=lines, t1=[None] * len(lines), dur=dur, name=re.sub(r"\W+", "_", args.title or "song").strip("_")[:40] or "song")]
     for k, s in enumerate(songs): s["k"] = k
     songs = songs[args.part::args.parts]; tag = f".part{args.part}" if args.parts > 1 else ""
@@ -163,7 +175,7 @@ def main():
         timed = not args.no_ts and all(t is not None for t, _ in s["lines"]) and bool(s["lines"])
         s["timed"] = timed
         s["prompt"] = SP.build(s["meta"], [(t or 0.0, x) for t, x in (s.get("plines") or s["lines"])], s["dur"], None,
-                               p_ts=0.0 if timed else 1.0, req=s.get("request") or args.request, marks=s.get("marks") or ())
+                               p_ts=0.0 if timed and not args.no_prompt_ts else 1.0, req=s.get("request") or args.request, marks=s.get("marks") or ())
         s["NB"] = int(s["dur"] * RATE) // BLK
     print(f"{len(songs)} songs, longest {max(s['dur'] for s in songs):.0f} s", flush=True)
     if args.recon: return recon(songs, out, tag, args)
@@ -172,20 +184,23 @@ def main():
     sd = torch.load(args.ckpt, map_location="cpu", mmap=True, weights_only=False); ta = sd["args"]
     marks = bool(ta.get("marks", 0))                                     # phrasing marks (vae/lyric_marks.py) in the cursor
     for s in songs: s["ids"], s["lstart"] = LM.song_ids([x for _, x in s["lines"]]) if marks else letters(s["lines"])
-    M = LiuBaiH(**(ta.get("tiny_cfg") or dict(lora=ta.get("lora", 0))), blk=ta.get("blk", 8), n_mark=N_MARK if marks else 0)
-    M.load_state_dict(sd["M"]); M = M.to(torch.bfloat16).eval()
+    with torch.device("meta"):                                           # no fp32 host copy / random init of 5.1B params
+        M = LiuBaiH(**(ta.get("tiny_cfg") or dict(lora=ta.get("lora", 0))), blk=ta.get("blk", 8), n_mark=N_MARK if marks else 0)
+    M.load_state_dict(sd["M"], assign=True); M = M.to(torch.bfloat16).eval()
     if args.devices: M.place([f"cuda:{d}" for d in args.devices.split(",")]); args.no_graph = True; dev = f"cuda:{args.devices.split(',')[0]}"
     else: M = M.to(dev)
     lat_m, lat_s = sd["lat_m"].to(dev), sd["lat_s"].to(dev); step = sd.get("step"); del sd
     vocab = M.emb.num_embeddings
     R = len(songs); NB = max(s["NB"] for s in songs); D = M.D; W = M.wb + M.wf
     gen = torch.Generator(device=dev).manual_seed(args.seed); ts = torch.linspace(0, 1, args.steps + 1, device=dev)
+    usecfg = args.cfg != 1.0 or not args.cfg1_skip_null                  # off: cfg 1 = conditional velocity only, no null rows
+    two = (lambda x: torch.cat([x, x])) if usecfg else (lambda x: x); RR = 2 * R if usecfg else R
     t0 = time.time()
     with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
         caches = [M.cache_init(1, dev, torch.tensor([prompt_ids(s["prompt"], ta.get("max_tok", 1536))], device=dev) % vocab) for s in songs]
         reqs = [s.get("request") or args.request for s in songs]               # CFG null = the song's own request (as in training)
-        nulls = {q: M.cache_init(1, dev, torch.tensor([SP.encode(SP.null_prompt(q))], device=dev) % vocab) for q in dict.fromkeys(reqs)}
-        nullc = [nulls[q] for q in reqs]
+        nulls = {q: M.cache_init(1, dev, torch.tensor([SP.encode(SP.null_prompt(q))], device=dev) % vocab) for q in dict.fromkeys(reqs)} if usecfg else {}
+        nullc = [nulls[q] for q in reqs] if usecfg else []
         cache = [{k: torch.cat([c[l][k] for c in caches] + [n[l][k] for n in nullc]) for k in caches[0][l]} for l in range(len(caches[0]))]
     print(f"prompts cached ({time.time() - t0:.0f}s), generating {NB} blocks x {args.steps} steps, cfg {args.cfg}", flush=True)
     z = torch.zeros(R, NB, D, device=dev); cs = np.zeros(R, np.int64); adv = np.zeros(R, np.int64)
@@ -198,28 +213,28 @@ def main():
                 for k, (t, _) in enumerate(s["lines"]):
                     if s["lstart"][k] is not None and t - args.lead <= tb and cs[r] < s["lstart"][k]: cs[r] = s["lstart"][k]
         Wc = torch.from_numpy(np.stack([windows(s["ids"], cs[r:r + 1], M.wb, M.wf)[0] for r, s in enumerate(songs)])).to(dev)
-        WW = torch.cat([Wc, nullw]); zprev = None if i == 0 else torch.cat([z[:, i - 1], z[:, i - 1]])
+        WW = torch.cat([Wc, nullw]) if usecfg else Wc; zprev = None if i == 0 else two(z[:, i - 1])
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
             h = M.step_hidden(zprev, WW, cache); lg = M.adv(h[:R]).float()
         a = torch.multinomial(torch.softmax(lg / args.adv_temp, -1), 1, generator=gen)[:, 0].cpu().numpy()
         for r, s in enumerate(songs):
-            lim = len(s["ids"]) + 1 - cs[r]
+            lim = len(s["ids"]) - cs[r]                                     # training cursor never passes the last letter
             if s["timed"]:                                                  # do not run into a line before its time
                 nxt = [s["lstart"][k] for k, (t, _) in enumerate(s["lines"]) if s["lstart"][k] is not None and t - args.lead > tb + BLK / RATE]
                 if nxt: lim = min(lim, max(0, min(nxt) - (0 if marks else 1) - cs[r]))   # marks: may pass the BREAK and wait on it
             a[r] = max(0, min(int(a[r]), lim))
-        A = torch.from_numpy(np.minimum(a, M.max_adv - 1)).to(dev); AA = torch.cat([A, nulla])
+        A = torch.from_numpy(np.minimum(a, M.max_adv - 1)).to(dev); AA = torch.cat([A, nulla]) if usecfg else A
         x = torch.randn(R, D, device=dev, generator=gen)
         graph = not args.no_graph and zprev is not None                       # block 0 has no previous block: eager
         if graph:
-            if G is None: G = GraphedVelocity(M, cache, torch.cat([x, x]), ts[0].expand(2 * R).contiguous(), WW, AA, zprev)
+            if G is None: G = GraphedVelocity(M, cache, two(x), ts[0].expand(RR).contiguous(), WW, AA, zprev)
             else: G.load(cache, WW, AA, zprev)
         for j in range(args.steps):
-            if graph: v = G(torch.cat([x, x]), ts[j].expand(2 * R))
+            if graph: v = G(two(x), ts[j].expand(RR))
             else:
                 with torch.autocast("cuda", dtype=torch.bfloat16):
-                    v = M.step_velocity(torch.cat([x, x]), ts[j].expand(2 * R), WW, AA, cache, zprev).float()
-            x = x + (ts[j + 1] - ts[j]) * (v[R:] + args.cfg * (v[:R] - v[R:]))
+                    v = M.step_velocity(two(x), ts[j].expand(RR), WW, AA, cache, zprev).float()
+            x = x + (ts[j + 1] - ts[j]) * ((v[R:] + args.cfg * (v[:R] - v[R:])) if usecfg else v)
         z[:, i] = x; cs += a; adv += a
         if i % 100 == 0: print(f"block {i}/{NB} {time.time() - t0:.0f}s", flush=True)
     del M, cache, G; torch.cuda.empty_cache()
@@ -228,18 +243,28 @@ def main():
 
 
 def write_songs(songs, zs, out, tag, args, step, t0):
-    from vae.msvae import MSVAE
-    V = MSVAE("cuda", amp=True)
-    for s, zz in zip(songs, zs):
-        y = V.decode(zz)[0].float().cpu().numpy().T
-        stem = f"{s['k']:03d}_{s['name']}"; s["file"] = stem + ".flac"
-        sf.write(out / f"{stem}.flac", np.clip(y, -1, 1), V.out_sr, subtype="PCM_16"); (out / f"{stem}.txt").write_text(s["prompt"], encoding="utf-8")
+    """latents (<stem>.lat.npy, MSVAE scale) + prompt + gen json first, then decode: a decoder failure keeps the generation
+    (re-decode with --decode-latents)"""
     keep = ("k", "name", "file", "dur", "timed", "letters", "adv", "prompt", "wsb")
+    for s, zz in zip(songs, zs):
+        stem = f"{s['k']:03d}_{s['name']}"; s["file"] = stem + ".flac"
+        np.save(out / f"{stem}.lat.npy", zz[0].float().cpu().numpy()); (out / f"{stem}.txt").write_text(s["prompt"], encoding="utf-8")
     json.dump(dict(args=vars(args), ckpt_step=step, songs=[{**{k: s[k] for k in keep if k in s}, "lang": s["meta"].get("lang"),
                "title": s["meta"].get("title"), "artists": s["meta"].get("artists"),
                "lines": [dict(t0=t, t1=t1, text=x) for (t, x), t1 in zip(s["lines"], s["t1"])]} for s in songs]),
               open(out / f"gen{tag}.json", "w"), indent=1, ensure_ascii=False)
+    print(f"latents saved ({time.time() - t0:.0f}s), decoding", flush=True)
+    decode_latents(out, [s["file"][:-5] for s in songs])
     print(f"done {len(songs)} songs in {time.time() - t0:.0f}s -> {out}", flush=True)
+
+
+def decode_latents(out, stems):
+    from vae.msvae import MSVAE
+    V = MSVAE("cuda", amp=True)
+    for stem in stems:
+        zz = torch.from_numpy(np.load(out / f"{stem}.lat.npy"))[None].cuda()
+        y = V.decode(zz)[0].float().cpu().numpy().T
+        sf.write(out / f"{stem}.flac", np.clip(y, -1, 1), V.out_sr, subtype="PCM_16")
 
 
 def recon(songs, out, tag, args):
