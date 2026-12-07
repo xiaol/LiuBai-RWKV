@@ -28,6 +28,9 @@ import numpy as np, torch, torch.nn.functional as F, torch.distributed as dist
 ROOT = Path(__file__).resolve().parents[1]; sys.path.insert(0, str(ROOT))
 from vae.gated_rwkv7 import LiuBaiH  # noqa: E402
 from vae.train_liubai_h import crop_letters, load_shard, song, lyric_inputs, TINY  # noqa: E402
+from vae import lyric_marks as LM  # noqa: E402
+from vae.cursor_lm import N_MARK  # noqa: E402
+from vae.align_words import SPACE  # noqa: E402
 from vae.cursor_lm import cursor_arrays, windows, NULL  # noqa: E402
 from vae import song_prompt as SP  # noqa: E402
 
@@ -75,9 +78,12 @@ def make_song(rng, d, meta, j, a, train=True):
     if T < 4 * GRID: return None
     F_ = min(T, Fm); c0 = int(rng.integers(0, (T - F_) // GRID + 1)) * GRID if train else 0
     null = train and rng.random() < a.p_null
+    lines0 = meta.get("lines") or []                                     # before the non-lyric reset below (marks need the text)
     if kind != "lyric": meta = dict(meta, lines=[], instrumental=kind == "inst")
     pr = prompt_ids(meta, c0, F_, random.Random(int(rng.integers(1 << 30))) if train else None, a, null and train)
-    al = crop_letters(ids, st, tab, c0, F_) if kind == "lyric" else ([], np.zeros(0), np.ones(F_, bool))
+    if kind != "lyric": al = ([], np.zeros(0), np.ones(F_, bool))
+    elif a.marks: al = LM.crop_marked(ids, st, tab, c0, F_, LM.match_lines(lines0, ids, tab, RATE), RATE)
+    else: al = crop_letters(ids, st, tab, c0, F_)
     return lat[c0:c0 + F_].astype(np.float32), al, np.asarray(pr, np.int64), null or kind == "unk"    # 4th = NULL cursor
 
 
@@ -163,11 +169,15 @@ def main():
     ap.add_argument("--p-suno", type=float, default=0.1, help="fixed share of shard visits from --data-suno (own pass, songs "
                     "repeat); 0 = suno is just part of the one pass")
     ap.add_argument("--sem-w", type=float, default=3.0); ap.add_argument("--sem", type=int, default=32); ap.add_argument("--sem-off", type=int, default=32)
+    ap.add_argument("--marks", type=int, default=-1, help="1 = phrasing marks in the cursor (vae/lyric_marks.py: pause / stop / hold / "
+                    "line break / brackets, user 2026-12-02); -1 = as in <out>/config.json (0 if none), so a plain resume keeps it")
     ap.add_argument("--seed", type=int, default=0); ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--eval-every", type=int, default=2500); ap.add_argument("--save-every", type=int, default=2500)
     ap.add_argument("--export-every", type=int, default=10000); ap.add_argument("--n-val", type=int, default=32); ap.add_argument("--val-sec", type=float, default=120.0)
     args = ap.parse_args()
     args.arch, args.mode, args.head, args.vae, args.enc, args.rate, args.blk, args.lora = "liubai_h", "cursor", "gated", "msvae", "msvae", RATE, 8, 0
+    if args.marks < 0:
+        cf = Path(args.out) / "config.json"; args.marks = int(json.load(open(cf)).get("marks", 0)) if cf.exists() else 0
 
     dist.init_process_group("nccl", timeout=datetime.timedelta(minutes=60)); rank, world = dist.get_rank(), dist.get_world_size(); lr_ = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(lr_); dev = torch.device("cuda", lr_); torch.backends.cuda.matmul.allow_tf32 = True
@@ -179,13 +189,16 @@ def main():
 
     torch.manual_seed(args.seed)
     tiny = dict(TINY, lora=0) if args.tiny else None
-    with torch.device(dev): M = LiuBaiH(**(tiny or dict(lora=0)), blk=8)                    # built on the GPU: no 20 GB host copy per rank
+    with torch.device(dev): M = LiuBaiH(**(tiny or dict(lora=0)), blk=8, n_mark=N_MARK if args.marks else 0)   # built on the GPU: no 20 GB host copy per rank
     if args.tiny:
         files = shard_files(args.data); lat = np.concatenate([load_shard(f + ".npz")["lat"][::7].astype(np.float32) for f in files[:4]])
         lat_m, lat_s = torch.from_numpy(lat.mean(0)), torch.from_numpy(lat.std(0)).clamp_min(1e-3)
     else:
         sd = torch.load(args.init_ckpt, map_location="cpu", mmap=True, weights_only=False)
-        M.load_state_dict(sd["M"]); lat_m, lat_s = sd["lat_m"].float(), sd["lat_s"].float(); del sd
+        r_ = M.load_state_dict(sd["M"], strict=False); lat_m, lat_s = sd["lat_m"].float(), sd["lat_s"].float(); del sd
+        assert not r_.unexpected_keys and set(r_.missing_keys) <= {"wx.weight"}, r_
+    if M.n_mark:                                                      # new mark rows start as SPACE (a dcp that has wx overwrites them)
+        with torch.no_grad(): M.wx.weight.copy_(M.wl.weight[SPACE].expand_as(M.wx.weight))
     lat_m, lat_s = lat_m.to(dev), lat_s.to(dev)
     dw = torch.ones(64, device=dev); S0 = slice(args.sem_off, args.sem_off + args.sem); dw[S0] = args.sem_w; dw = dw / dw.mean()
     for n_, p in M.named_parameters():
@@ -217,7 +230,11 @@ def main():
     step = 0; ck = out / "dcp"
     if (ck / ".metadata").exists():
         msd, osd = get_state_dict(M, opt); st = dict(model=msd, opt=osd, ema=ema, step=torch.tensor(0))
-        dcp.load(st, checkpoint_id=str(ck)); set_state_dict(M, opt, model_state_dict=st["model"], optim_state_dict=st["opt"])
+        from torch.distributed.checkpoint import DefaultLoadPlanner, FileSystemReader
+        new_wx = M.n_mark and "model.wx.weight" not in FileSystemReader(str(ck)).read_metadata().state_dict_metadata
+        dcp.load(st, checkpoint_id=str(ck), planner=DefaultLoadPlanner(allow_partial_load=bool(new_wx)))   # marks added: wx stays new
+        set_state_dict(M, opt, model_state_dict=st["model"], optim_state_dict=st["opt"])
+        if new_wx: say("marks: wx not in the checkpoint, starts from the SPACE row")
         for g, b in zip(opt.param_groups, conf_lr): g["base_lr"] = b
         step = int(st["step"]); say(f"resumed at step {step}")
 

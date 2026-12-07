@@ -33,6 +33,9 @@ prompts. Our latent merges the jobs of YuE2's semantic codes (dims 0–31) and Y
 YuE2-Vae 0.458). Running 2026-10-31: `out/clm/e1_gated_s0_wkv` (E1 gated head re-run with live WKV, v4 latents, `--sem-w 3`,
 20k steps) and a 6-rank `tools/precompute_latents.py`.
 
+**Order (user, 2026-11-29):** s1 pre-training (`out/liubai_song/s1`, 755k steps) finishes first; lyric post-training follows,
+see **"Post-training plan"** at the end of this file.
+
 **YuE2 for comparison** (paper §2.2, §3.3, App. B.1/B.2; checked 2026-10-31):
 * Sequence: `[caption + lyrics text] [ABC_START] lead sheet [ABC_END] [MUSIC_START] semantic codes [MUSIC_END]` | continuous
   VAE latents (NAR). Lyrics are ordinary text tokens, whole string, untimed, not interleaved; codes use a disjoint id range;
@@ -157,6 +160,9 @@ frame on tokens + the LM's hidden state + the time-aligned phoneme stream; losse
 the term that fixed R1-a's 8.5 dB spectral tilt) + lyric CTC on generated latents. Then 2–4-step distillation.
 
 ## Phase D/E — LM and RL
+> **2026-11-29: superseded by "Post-training plan" at the end of this file** (after s1 pre-training: PT0 baseline, PT1 latent
+> lyric-reward model, PT2 3B DPO, PT3 SuperMimic-style first-order reward fine-tune).
+
 Stage-1 RWKV (G1k 2.9B base) on the full corpus in our tokens, section/line layout from LRC; YuE2-generated songs as extra
 lyric-following data. Then GRPO with ASR (lyric CER) + style rewards. Target: lyric CER < 0.3, then WildSongBench vs Suno v6.
 
@@ -539,3 +545,100 @@ generalises to unseen crops and to swapped lyrics (it sings the given text, not 
 worse. On-policy (CFG-1-only pairs) is at least as good as mixing in CFG-3 winners. lattn with live WKV: still no CFG-1 gain →
 drop local attention. Not checked yet: sound quality (MERT cos / LTAS / crest), listening, reward hacking (Whisper-judged,
 same ASR family as the gate: re-score with Qwen3-ASR before trusting the size of the gain), second seed, iterated DPO rounds.
+
+## Post-training plan (written 2026-11-29): starts only after s1 pre-training is done
+
+**Order is fixed (user, 2026-11-29): pre-training first.** Run s1 (`out/liubai_song/s1`) runs to its planned end (755k steps,
+~January) on all 4 GPUs. Nothing below runs on a GPU before then. During s1 the only allowed work is code plus CPU tests
+on tiny configs. Post-training starts from the final s1 EMA checkpoint.
+
+**Why post-training is needed.** At 180k the teacher-forced held-out loss is still falling (fl_own 0.7765 → 0.708), but the
+lyric-use gaps have been flat since ~90k (gap_swap ≈ 0.007, gap_null ≈ 0.005). Whole-song CER at 20k was 1.18 (recon ceiling
+0.51) and got worse through the song (thirds 0.95 / 1.23 / 1.38). The flow loss is distillation of reference latents, so it
+gives almost no lyric gradient. The binding needs an objective of its own. This is the same conclusion as R3.1 (2026-09-20).
+Evidence that an objective works: Diffusion-DPO at 208M (2026-11-01, above) moved CFG-1 own CER 0.819 → 0.576, generalised
+to swapped lyrics and did not hurt CFG 3.
+
+**Source of the new idea: SuperMimic** (arXiv 2610.28480, code github.com/hybridrobotics/supermimic, read 2026-11-29). It is
+humanoid motion tracking. The policy is trained by backpropagating a dense per-step tracking reward through short imagined
+rollouts (H = 32) of a learned differentiable model. The model is fit online on the policy's own data from a replay buffer,
+and a critic bootstraps the return beyond H. It beats a 128-GPU PPO tracker on 1 GPU in 3 h. On the same learned model,
+first-order gradients reached PPO's best return with ~64× fewer rollout steps. A reward-trained interface beat a
+distilled one on 650/672 tests. **Mapping to us:** lyric following is a tracking problem. The cursor's timed letters are the
+reference motion and each 0.32 s block is one control step. The generator is already differentiable; what is not
+differentiable is the judge (MSVAE decode → Qwen3-ASR → edit distance). So our "world model" is a **learned lyric-reward
+model**, not a dynamics model. What does not carry over: their 1000× comes from replacing a slow simulator (we have none).
+Their reward is analytic in the physical state, while ours is a learned perceptual judge, so the risk of reward hacking is much
+higher. Their model is a ~100-dim MLP, ours a 5.1B generator.
+
+**PT0: baseline (first GPU job after s1).** Score the final s1 checkpoint on full WildSongBench (`tools/wsb/score.py`: `per`,
+`per2`, SongBench, AudioBox, 2 candidates per prompt as YuE2) and on the 16 dev songs (`scripts/song_eval_chain.sh`, CER by
+song third). Every later stage is compared to PT0 and to the stage before it.
+
+**PT1: latent lyric-reward model R_ω** (prerequisite for PT3; also a cheap pair ranker for PT2).
+* Model: a small causal RWKV over MSVAE latents (25 Hz × 64; linguistic dims 32–63 first, test all 64) → per-frame CTC over
+  the romanised letters of `vae/model.LETTERS`. Per-block reward r_t = CTC log-prob of the cursor's letter window, aligned
+  by the advance head's targets. That makes the reward dense per block, like SuperMimic's per-step tracking reward.
+* Data: (a) real songs' latents with LRC / YRC / MMS letters (already precomputed); (b) a **replay buffer of the generator's
+  own samples**, with targets = the romanised Qwen3-ASR transcript, i.e. what was actually sung, not the prompt. SuperMimic
+  fits its model on its own policy's data because that is the distribution the gradient is taken on. Generated latents are
+  off the real-latent distribution.
+* Alternative arm: no new model. Backprop through the frozen MSVAE decoder into `vae/sing_asr.py` (mel CTC). Costs more per
+  step but is harder to game. Keep it as the fallback if R_ω fails its gate.
+* **Gate:** on s1 generations (16 dev songs + WSB 192 × 2 from PT0), Spearman(R_ω CER, Qwen3-ASR CER) ≥ 0.7 per song and also
+  per 5 s window. Below that, R_ω is not trusted as a training signal, only as a filter.
+
+**PT2: DPO at 3B (proven recipe, scaled; the model-free baseline).** Port `vae/dpo_cursor_lm.py` (Diffusion-DPO in flow form,
+on-policy CFG-1 pairs, arm a_onpol) from 208M crops to LiuBaiH whole songs or ≤ 60 s windows. Pairs are ranked by Qwen3-ASR
+PER. `per2` is the reward-hacking check and SongBench / AudioBox stay held out (`docs/WSB_EVAL.md`). Iterate rounds on fresh
+samples. Log GPU-hours to each PER level: this is the compute curve PT3 has to beat, like SuperMimic's PPO-Sim comparison.
+
+**PT3: first-order reward fine-tune (the SuperMimic arm).** Pilot at 208M first (PT3a, on `e1_gated_s0_wkv`, against the
+existing DPO a_onpol result: CFG-1 own 0.576 on the 96 gate crops), then 3B (PT3b) only if PT3a beats or ties DPO at lower
+cost.
+* Rollout: the start state is the WKV state after a prefix taken from data. Prefixes come from real songs and from the replay
+  buffer (SuperMimic's Dyna-style starts). Then H blocks run free with fixed flow noise, so sampling is deterministic. Because the
+  rollout is free-running, the model is trained on its own drift. That targets the thirds pattern (0.95 / 1.23 / 1.38),
+  which teacher-forced training never sees.
+* Objective: J = Σ_{t<H} γ^t r_t + γ^H V(S_H, cursor) with R_ω frozen inside the backward pass. The gradient flows through the
+  last K Euler steps of each block (K = 1–2, DRaFT-style truncation) and through the WKV state across blocks. **Value head**
+  V on the WKV state + cursor position, fit to GAE(λ 0.95) targets of the imagined rewards, 5 epochs per update. Anchor:
+  the s1 flow loss on real data, weight swept, so sound quality does not drift.
+* Loop: as SuperMimic's Algorithm A.1. Collect samples → refit R_ω on the refreshed replay buffer (Qwen3-ASR labels) → policy
+  update. Qwen3-ASR stays in the loop as the labeler; it is never differentiated.
+* Sweeps: H ∈ {4, 8, 16} blocks (1.3–5 s, about one lyric line), with and without V. Their result: no critic fails at
+  H ≤ 16, H = 32 best, H = 128 worse. Our H will be set by memory, so the first job is a memory and throughput probe on
+  4 × A100-40GB (FSDP2, activation checkpointing). No cost estimate is claimed before that probe.
+* Stabilisers taken from the SuperMimic code (`learners/policy_learner.py`): clip the global gradient norm to 1.0, then each
+  element to 0.1; Adam β2 0.95 for fast recovery after gradient spikes; deterministic rollouts.
+* **Hard-segment starts** (their return-based reset sampling): per-(song, 5 s window) running adherence score; prefixes drawn
+  50 % uniform, 40 % softmax(−25·G/Gmax) toward the worst windows, 10 % by past weight. Applies to PT2 pair sampling too.
+  This is post-training only: s1 keeps its no-replacement pass.
+* **Gates:** (1) WSB `per` at or below PT2 for fewer GPU-hours; (2) `per2` moves with `per`, otherwise this is fitting R_ω or
+  Qwen3-ASR; (3) SongBench / AudioBox not below PT0 beyond noise, plus listening; (4) CER by song third flatter than PT0.
+  **Decision:** if PT3 wins on (1) and passes (2)–(4), it becomes the main post-training line, with PT2 DPO rounds optionally
+  on top. Otherwise DPO is the line and R_ω is kept only as a pair ranker.
+
+**Prep allowed while s1 trains (code only, CPU tests on tiny configs, no GPU):** the R_ω data loader over the existing latent
+shards plus the replay-buffer format; the PT3 rollout loss with value head and truncated gradient on a toy LiuBaiH; the
+whole-song DPO port; and the hard-segment sampler.
+
+### 2026-12-02 phrasing marks in the s1 cursor (restart at 235k with `--marks 1`)
+User report: songs from untimed lyrics run one line into the next without a breath. Cause: `vae.data.romanise` keeps only
+a-z ' and space, lines were joined by the same SPACE as words (timed by the next line's first letter), so the cursor never
+saw a line end, comma, Chinese space-comma, `~` or bracket. YRC timing (1500 songs, start -> next start, median): syllable
+0.30 s, before `, ，、;` 0.63, before a CJK space 0.63, before `. ! ?` 0.55, line end 1.21, before `~ …` 2.11.
+Fix (`vae/lyric_marks.py`): six mark tokens after NULL (PAUSE, STOP, HOLD, BREAK, OPEN, CLOSE) in their own embedding
+`LiuBaiH.wx` (init = SPACE row, so the 235k checkpoint resumes with a partial dcp load). Words are exactly
+`romanise(text).split()`, so the shard letters / MMS / YRC starts are reused: 100 % of 83k line rows match, no re-alignment.
+Marks are timed at the end of the word before them (min(next letter, max(last letter + 0.1 s, first letter + 0.35 s /
+0.6 s for BREAK))), so the cursor waits on them through the pause. `gen_song.py` builds the same cursor when the checkpoint
+args have `marks`; with timestamps the cursor may now pass the BREAK before the next line's time. `--marks` is inherited
+from config.json on a plain resume.
+Chinese numerals (same restart): uroman gives digits, so romanise dropped 40 character kinds = 1.6 % of CJK characters
+(一 alone 18.8k in 20 shards; also 千 三 二 十 百, 陌 / 拾 / 漆 of 陌生 / 收拾 / 漆黑). lyric_marks.EXTRA reads them (Mandarin, as
+uroman reads all Han); they are not in the shard letters, so crop_marked times them evenly between the aligned neighbour
+words (5.2k inserted syllables in 4 shards, 100 % of rows still match). Kana ー = HOLD. vae.data.romanise itself is
+unchanged (YRC overlay and the CER scorers still use it).
+Still open (needs re-alignment, s1 paused for 1.5-3 days): G2P / phonemes (kanji read as Mandarin, polyphones), exact
+timing of the numerals.

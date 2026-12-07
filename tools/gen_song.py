@@ -7,7 +7,8 @@ inputs : either one song from flags (--lyrics FILE: .lrc "[mm:ss.xx] text" lines
          learned from suno94k); --dur seconds, default last timestamp + 20 s or 30 s + 3 s/line)
          or --dev N: the first N held-out dev songs of the precomputed shards (their metadata + timed lyrics, length capped
          at --max-sec), for listening tests. --no-ts drops the timestamps (prompt without times, free cursor timing).
-lyrics : romanised letters (vae.data) per line, lines joined by a space = the training cursor string. With timestamps the
+lyrics : romanised letters (vae.data) per line, lines joined by a space = the training cursor string (checkpoints trained with
+         --marks: vae/lyric_marks.song_ids, punctuation / bracket marks and BREAK between lines). With timestamps the
          cursor jumps to a line's first letter when its start time is reached and cannot enter the next line early.
 sampler: incremental (LiuBaiH.cache_init / step_hidden / step_velocity), Euler --steps, CFG --cfg on the flow velocity
          against the null prompt + NULL cursor (two rows per song); cursor advance sampled from the advance head.
@@ -26,6 +27,8 @@ from vae.gated_rwkv7 import LiuBaiH  # noqa: E402
 from vae.data import romanise, encode_text  # noqa: E402
 from vae.cursor_lm import windows, NULL  # noqa: E402
 from vae.align_words import SPACE  # noqa: E402
+from vae import lyric_marks as LM  # noqa: E402
+from vae.cursor_lm import N_MARK  # noqa: E402
 from vae import song_prompt as SP  # noqa: E402
 from vae.graph_step import GraphedVelocity  # noqa: E402
 
@@ -132,6 +135,8 @@ def main():
     ap.add_argument("--part", type=int, default=0); ap.add_argument("--parts", type=int, default=1)
     ap.add_argument("--recon", action="store_true", help="with --test/--dev: decode the songs' true latents (no LM)")
     ap.add_argument("--no-graph", action="store_true")
+    ap.add_argument("--devices", default="", help="split the model's layers over these GPUs, e.g. 0,1,2,3 (to run next to a "
+                    "training job; implies --no-graph). Default: everything on one GPU")
     ap.add_argument("--wsb", default="", help="WildSongBench prompts: 'all' or comma list of prompt indices (0-191); songs carry "
                     "`wsb` for tools/wsb/score.py. Seed per WSB candidate: use --seed 831001 / 831019 for candidates 0 / 1")
     ap.add_argument("--wsb-manifest", default=WSB_MANIFEST); ap.add_argument("--wsb-sec-per-line", type=float, default=4.0)
@@ -159,14 +164,19 @@ def main():
         s["timed"] = timed
         s["prompt"] = SP.build(s["meta"], [(t or 0.0, x) for t, x in (s.get("plines") or s["lines"])], s["dur"], None,
                                p_ts=0.0 if timed else 1.0, req=s.get("request") or args.request, marks=s.get("marks") or ())
-        s["ids"], s["lstart"] = letters(s["lines"]); s["NB"] = int(s["dur"] * RATE) // BLK
+        s["NB"] = int(s["dur"] * RATE) // BLK
     print(f"{len(songs)} songs, longest {max(s['dur'] for s in songs):.0f} s", flush=True)
     if args.recon: return recon(songs, out, tag, args)
     if not args.ckpt: ap.error("--ckpt is required unless --recon")
 
     sd = torch.load(args.ckpt, map_location="cpu", mmap=True, weights_only=False); ta = sd["args"]
-    M = LiuBaiH(**(ta.get("tiny_cfg") or dict(lora=ta.get("lora", 0))), blk=ta.get("blk", 8))
-    M.load_state_dict(sd["M"]); M = M.to(dev, torch.bfloat16).eval(); lat_m, lat_s = sd["lat_m"].to(dev), sd["lat_s"].to(dev); step = sd.get("step"); del sd
+    marks = bool(ta.get("marks", 0))                                     # phrasing marks (vae/lyric_marks.py) in the cursor
+    for s in songs: s["ids"], s["lstart"] = LM.song_ids([x for _, x in s["lines"]]) if marks else letters(s["lines"])
+    M = LiuBaiH(**(ta.get("tiny_cfg") or dict(lora=ta.get("lora", 0))), blk=ta.get("blk", 8), n_mark=N_MARK if marks else 0)
+    M.load_state_dict(sd["M"]); M = M.to(torch.bfloat16).eval()
+    if args.devices: M.place([f"cuda:{d}" for d in args.devices.split(",")]); args.no_graph = True; dev = f"cuda:{args.devices.split(',')[0]}"
+    else: M = M.to(dev)
+    lat_m, lat_s = sd["lat_m"].to(dev), sd["lat_s"].to(dev); step = sd.get("step"); del sd
     vocab = M.emb.num_embeddings
     R = len(songs); NB = max(s["NB"] for s in songs); D = M.D; W = M.wb + M.wf
     gen = torch.Generator(device=dev).manual_seed(args.seed); ts = torch.linspace(0, 1, args.steps + 1, device=dev)
@@ -196,7 +206,7 @@ def main():
             lim = len(s["ids"]) + 1 - cs[r]
             if s["timed"]:                                                  # do not run into a line before its time
                 nxt = [s["lstart"][k] for k, (t, _) in enumerate(s["lines"]) if s["lstart"][k] is not None and t - args.lead > tb + BLK / RATE]
-                if nxt: lim = min(lim, max(0, min(nxt) - 1 - cs[r]))
+                if nxt: lim = min(lim, max(0, min(nxt) - (0 if marks else 1) - cs[r]))   # marks: may pass the BREAK and wait on it
             a[r] = max(0, min(int(a[r]), lim))
         A = torch.from_numpy(np.minimum(a, M.max_adv - 1)).to(dev); AA = torch.cat([A, nulla])
         x = torch.randn(R, D, device=dev, generator=gen)

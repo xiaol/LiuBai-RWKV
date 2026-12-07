@@ -184,8 +184,9 @@ class LiuBaiH(nn.Module):
     mode = "cursor"
 
     def __init__(s, n_layer=32, C=2560, vocab=65536, dims=(96, 96, 64, 320), latent=64, blk=4, lora=64, dc=256, wb=4, wf=20,
-                 max_adv=24, iso=False, lattn=False, da=512):
+                 max_adv=24, iso=False, lattn=False, da=512, n_mark=0):
         super().__init__(); s.latent, s.blk, s.wb, s.wf, s.max_adv, s.iso, s.lattn, s.C = latent, blk, wb, wf, max_adv, iso, lattn, C
+        s.n_mark = n_mark                                                 # phrasing marks (vae/lyric_marks.py), ids N_CTC + 2 ..
         s.emb = nn.Embedding(vocab, C); s.ln_out = nn.LayerNorm(C); s.head = nn.Linear(C, vocab, bias=False)
         s.blocks = nn.ModuleList(Block(C, i, dims, lora, dc, lattn, da) for i in range(n_layer))
         s.inp = nn.Linear(latent * blk, C); s.bos = nn.Parameter(torch.zeros(C)); s.kind = nn.Embedding(2, C)   # audio A / F rows
@@ -194,6 +195,7 @@ class LiuBaiH(nn.Module):
         s.norm_f = AdaLN(C, dc); s.out = nn.Linear(C, latent); nn.init.zeros_(s.out.weight); nn.init.zeros_(s.out.bias)
         from .cursor_lm import N_CTC
         s.wl = nn.Embedding(N_CTC + 2, 64); s.wpos = nn.Parameter(torch.randn(wb + wf, 64) * 0.02); s.win = nn.Linear((wb + wf) * 64, C)
+        if n_mark: s.wx = nn.Embedding(n_mark, 64)                       # own table: checkpoints without marks load as they are
         s.adv = nn.Linear(C, max_adv); s.adv_emb = nn.Embedding(max_adv + 1, C)                  # id max_adv = null
         if lattn: s.cin = nn.Linear(latent, C); s.cpos = nn.Parameter(torch.randn(blk, C) * 0.02); s.lmem = nn.Linear(64, C)
         s.D = latent * blk
@@ -212,6 +214,12 @@ class LiuBaiH(nn.Module):
             s.norm_f.weight.copy_(s.ln_out.weight); s.norm_f.bias.copy_(s.ln_out.bias)
         return [k for k in miss if not k.endswith(("_f.weight", "_f.bias")) or "mod" in k]
 
+    def lemb(s, lyr):
+        """cursor window ids -> [.., 64]: letters / PAD / END / NULL from wl, phrasing marks (>= N_CTC + 2) from wx"""
+        if not s.n_mark: return s.wl(lyr)
+        k = s.wl.num_embeddings; m = lyr >= k
+        return torch.where(m[..., None], s.wx((lyr - k).clamp(0, s.n_mark - 1)), s.wl(lyr.clamp(max=k - 1)))
+
     def forward(s, z, xt, t, lay, lyr=None, a_c=None, gidx=None, txt=None):
         """z [B,NB,D] clean blocks (z[:, :-1] read), xt [B,K,blk,latent] noisy frames of the blocks lay["nar"], t [B,K], lyr [B,NB,W]
         cursor windows, a_c [B,NB] advance ids, gidx [K] block of each F group, txt [B,P] text ids (P = len(lay["t_pos"]))
@@ -224,7 +232,7 @@ class LiuBaiH(nn.Module):
         fr = s.fin(xt.to(dt)) + s.fpos + s.kind.weight[1] + s.tin(ct)
         mx = None
         if lyr is not None:                                                                  # cursor window i on A_i and on block i's F groups
-            le = s.wl(lyr) + s.wpos; ca = s.win(le.flatten(2).to(dt)); a = a + ca
+            le = s.lemb(lyr) + s.wpos; ca = s.win(le.flatten(2).to(dt)); a = a + ca
             if K:
                 fr = fr + (ca[:, gidx] + s.adv_emb(a_c[:, gidx]))[:, :, None]
                 if s.lattn: mx = s.lmem(le[:, gidx].to(dt))
@@ -259,33 +267,56 @@ class LiuBaiH(nn.Module):
     # never writes S; per block one step_hidden, then each flow step is a blk-row pass against the cached state
     def cache_init(s, B, device, txt=None):
         """-> per-layer cache; txt [B,P] optional text prefix, run through the causal stream first"""
-        dt = s.inp.weight.dtype; H = s.C // N_HEAD; z = lambda: torch.zeros(B, s.C, device=device, dtype=dt)
-        cache = [dict(S=torch.zeros(B, H, N_HEAD, N_HEAD, device=device, dtype=torch.promote_types(dt, torch.float32)), p1=z(), p2=z())
-                 for _ in s.blocks]
+        dt = s.inp.weight.dtype; H = s.C // N_HEAD; split = s._split()
+        z = lambda d: torch.zeros(B, s.C, device=d, dtype=dt)
+        cache = []
+        for b in s.blocks:
+            d = b.ln1.weight.device if split else device                     # each layer's cache lives with the layer (place())
+            cache.append(dict(S=torch.zeros(B, H, N_HEAD, N_HEAD, device=d, dtype=torch.promote_types(dt, torch.float32)), p1=z(d), p2=z(d)))
         if txt is not None:
             for p in range(txt.shape[1]): s._step_a(s.emb(txt[:, p]), cache)
         return cache
 
+    def place(s, devices):
+        """inference only: blocks in contiguous chunks over `devices`, everything else on devices[0]. The incremental API
+        (cache_init / step_hidden / step_velocity) moves activations between chunks; forward() is not split.
+        Used to run the 5.1B next to a training job that leaves ~10 GB per GPU (tools/gen_song.py --devices)."""
+        devices = [torch.device(d) for d in devices]; n = len(s.blocks)
+        for i, b in enumerate(s.blocks): b.to(devices[i * len(devices) // n])          # blocks first, straight from the CPU
+        for name, m in s.named_children():
+            if name != "blocks": m.to(devices[0])
+        for name, p in list(s.named_parameters(recurse=False)): setattr(s, name, nn.Parameter(p.data.to(devices[0]), p.requires_grad))
+        return s
+
+    def _split(s): return s.blocks[0].ln1.weight.device != s.blocks[-1].ln1.weight.device
+
     def _step_a(s, a, cache):
-        x = a[:, None].to(s.inp.weight.dtype); vf = None
-        for b, cl in zip(s.blocks, cache): x, vf = b.step_a(x, vf, cl)
-        return x[:, 0]
+        x = a[:, None].to(s.inp.weight.dtype); vf = None; split = s._split()
+        for b, cl in zip(s.blocks, cache):
+            if split:
+                d = b.ln1.weight.device; x = x.to(d); vf = None if vf is None else vf.to(d)
+            x, vf = b.step_a(x, vf, cl)
+        return x[:, 0].to(s.inp.weight.device)
 
     def step_hidden(s, zprev, lyr_i, cache):
         """A token of block i: zprev [B,D] block i-1 (None at i = 0), lyr_i [B,W] window i -> h_i [B,C] (after ln_out)"""
         B = lyr_i.shape[0]; dt = s.inp.weight.dtype
-        a = (s.bos.expand(B, -1) if zprev is None else s.inp(zprev.to(dt))) + s.kind.weight[0] + s.win((s.wl(lyr_i) + s.wpos).flatten(1).to(dt))
+        a = (s.bos.expand(B, -1) if zprev is None else s.inp(zprev.to(dt))) + s.kind.weight[0] + s.win((s.lemb(lyr_i) + s.wpos).flatten(1).to(dt))
         return s.ln_out(s._step_a(a, cache))
 
     def step_velocity(s, xt, t, lyr_i, a_i, cache, zprev=None):
         """flow step of block i after step_hidden(.., lyr_i, cache): xt [B,D], t [B], a_i [B] advance ids -> v [B,D]"""
         B = xt.shape[0]; dt = s.inp.weight.dtype; ct = s.tm(t_embed(t.reshape(-1).float(), 256).to(dt))[:, None]
-        le = s.wl(lyr_i) + s.wpos; ca = s.win(le.flatten(1).to(dt))
+        le = s.lemb(lyr_i) + s.wpos; ca = s.win(le.flatten(1).to(dt))
         x = s.fin(xt.view(B, s.blk, s.latent).to(dt)) + s.fpos + s.kind.weight[1] + s.tin(ct) + (ca + s.adv_emb(a_i))[:, None]
         mem = None
         if s.lattn:
             zp = xt.new_zeros(B, s.blk, s.latent) if zprev is None else zprev.view(B, s.blk, s.latent)
             mem = torch.cat([s.lmem(le.to(dt)), s.cin(zp.to(dt)) + s.cpos], 1)
-        vf = None
-        for b, cl in zip(s.blocks, cache): x, vf = b.step_f(x, vf, ct, mem, cl, s.iso)
-        return s.out(s.norm_f(x, ct)).reshape(B, -1)
+        vf = None; split = s._split(); c_, m_ = ct, mem
+        for b, cl in zip(s.blocks, cache):
+            if split:
+                d = b.ln1.weight.device; x = x.to(d); vf = None if vf is None else vf.to(d)
+                c_ = ct.to(d); m_ = None if mem is None else mem.to(d)
+            x, vf = b.step_f(x, vf, c_, m_, cl, s.iso)
+        return s.out(s.norm_f(x.to(ct.device), ct)).reshape(B, -1)
