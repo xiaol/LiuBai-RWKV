@@ -4,12 +4,14 @@ MSVAE latents block by block (0.32 s) -> 48 kHz stereo. No audio prompt.
 
 inputs : either one song from flags (--lyrics FILE: .lrc "[mm:ss.xx] text" lines or plain text, one sung line per line;
          --title --artist --album --lang ISO-639-3 --live --style "dream pop, female vocals, slow" (Suno-style tag line,
-         learned from suno94k); --dur seconds, default last timestamp + 20 s or 30 s + 3 s/line)
+         learned from suno94k); --dur seconds, default last timestamp + 20 s or 30 s + 3 s/line; with lyrics the generated
+         length is --auto-dur by default: cursor end + 20 s, then a --fade 4 s fade-out)
          or --dev N: the first N held-out dev songs of the precomputed shards (their metadata + timed lyrics, length capped
          at --max-sec), for listening tests. --no-ts drops the timestamps (prompt without times, free cursor timing).
 lyrics : romanised letters (vae.data) per line, lines joined by a space = the training cursor string (checkpoints trained with
          --marks: vae/lyric_marks.song_ids, punctuation / bracket marks and BREAK between lines). With timestamps the
-         cursor jumps to a line's first letter when its start time is reached and cannot enter the next line early.
+         cursor jumps to a line's first letter when its start time is reached and cannot enter the next line early
+         (--ts-no-jump: no jump, nothing skipped; a stamp is only a "not before" and lines may start late).
 sampler: incremental (LiuBaiH.cache_init / step_hidden / step_velocity), Euler --steps, CFG --cfg on the flow velocity
          against the null prompt + NULL cursor (two rows per song); cursor advance sampled from the advance head.
          or --test FILE: a fixed song list (data/song_test16.json: id, shard, j), split over GPUs with --part i --parts n
@@ -36,19 +38,34 @@ RATE, BLK = 25.0, 8
 LRC = re.compile(r"\[(\d+):(\d+)(?:[.:](\d+))?\]")
 
 
-def read_lyrics(path):
+LRC_ID = re.compile(r"^\[(ti|ar|al|au|by|re|ve|length|offset|la|lang)\s*:.*\]$", re.I)
+
+
+def read_lyrics(path, with_marks=False):
     """-> [(t0 or None, text)]. LRC: [mm:ss.xx] / [mm:ss:xx] / [mm:ss]; a line with several stamps ([00:10.00][01:20.00] chorus)
-    is repeated at each; timed lines are sorted by time. Tag lines ([ti:...], [verse]) are skipped."""
-    out = []
+    is repeated at each; timed lines are sorted by time. LRC ID tags ([ti:...], [ar:...]) are skipped.
+    with_marks: also -> marks [(t0, "[Verse 1]")], the bracket-only lines (Suno section / performance directives), each at the
+    time of the next sung line as tools/ingest_suno94k.py does (untimed lyrics: at the next line's index, which keeps the order
+    in the prompt; trailing marks after the last line). Without it bracket lines are dropped, as before."""
+    out, marks, pend = [], [], []
     for l in open(path, encoding="utf-8"):
         l = l.strip(); tl = []
         while (m := LRC.match(l)):
             tl.append(int(m.group(1)) * 60 + int(m.group(2)) + (float("0." + m.group(3)) if m.group(3) else 0.0)); l = l[m.end():].strip()
-        if tl: out += [(t, l) for t in tl]
-        elif l and not l.startswith("["): out.append((None, l))
-    out = [(t, x) for t, x in out if x]
+        if not tl and l.startswith("["):
+            if l.endswith("]") and not LRC_ID.match(l): pend.append(" ".join(l.split()))
+            continue
+        if not l: continue
+        ts_ = tl or [None]
+        for t in ts_:
+            marks += [(t if t is not None else float(len(out)), x) for x in pend]
+            out.append((t, l))
+        pend = []
+    if pend:
+        tl = [t for t, _ in out if t is not None]
+        marks += [((max(tl) + 1.0) if tl else float(len(out)), x) for x in pend]
     if out and all(t is not None for t, _ in out): out.sort(key=lambda r: r[0])
-    return out
+    return (out, marks) if with_marks else out
 
 
 def letters(lines):
@@ -128,10 +145,20 @@ def main():
     ap.add_argument("--lyrics", default=""); ap.add_argument("--title", default=""); ap.add_argument("--artist", default="")
     ap.add_argument("--album", default=""); ap.add_argument("--lang", default=""); ap.add_argument("--live", action="store_true"); ap.add_argument("--instrumental", action="store_true", help="no vocals (prompt instrumental: true, no lyrics)")
     ap.add_argument("--style", default="", help="style caption, Suno tag-line style: 'dream pop, female vocals, slow, warm'")
+    ap.add_argument("--suno-marks", action="store_true", help="keep the lyric file's bracket-only lines ([Verse 1], [Chorus], "
+                    "[male tenor vocals]) as prompt marks, as suno94k songs had them (not sung: no cursor letters)")
     ap.add_argument("--dur", type=float, default=0.0)
+    ap.add_argument("--no-dur", action="store_true", help="leave dur: out of the prompt (training drops it with p_field 0.3): the model "
+                    "paces the lyrics without a length target; --dur then only sets how many seconds are generated")
     ap.add_argument("--request", default="Make a song.", help="user request text, any language / wording (chat template User turn)")
     ap.add_argument("--dev", type=int, default=0); ap.add_argument("--data", default="/models/rwkv-music/data/lat_msvae_full/lyric")
     ap.add_argument("--max-sec", type=float, default=300.0); ap.add_argument("--no-ts", action="store_true")
+    ap.add_argument("--auto-dur", type=float, default=None, metavar="OUTRO", help="the length follows the cursor, not "
+                    "--dur: generate until the cursor has started the last lyric letter, then OUTRO more seconds (cap --max-sec). "
+                    "--dur still goes into the prompt unless --no-dur; the same seed gives the same song up to the stop. "
+                    "Default: 20 for a song from flags (--lyrics), 0 = off for --dev / --test / --wsb / --recon")
+    ap.add_argument("--fade", type=float, default=4.0, help="s of cosine fade-out on the decoded audio of songs whose length "
+                    "--auto-dur set (its stop or the --max-sec cap); 0 = hard cut. Also applied by --decode-latents (from gen*.json)")
     ap.add_argument("--no-prompt-ts", action="store_true", help="drop timestamps from the prompt text only; the cursor still follows them")
     ap.add_argument("--cfg", type=float, default=3.0); ap.add_argument("--steps", type=int, default=24)
     ap.add_argument("--cfg1-skip-null", action="store_true", help="with --cfg 1: drop the (cancelled) null rows, batch R not 2R. "
@@ -139,6 +166,8 @@ def main():
                     "drift changes the sampled cursor, so the same seed gives a different song than without the flag")
     ap.add_argument("--adv-temp", type=float, default=1.0); ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--lead", type=float, default=0.16, help="s before a line's timestamp at which the cursor may enter it")
+    ap.add_argument("--ts-no-jump", action="store_true", help="timed: never jump the cursor to a line at its stamp (no letters "
+                    "skipped); stamps only stop a line from starting early, so a lagging model starts later lines late")
     ap.add_argument("--test", default="", help="fixed song list json (id, shard, j), e.g. data/song_test16.json")
     ap.add_argument("--part", type=int, default=0); ap.add_argument("--parts", type=int, default=1)
     ap.add_argument("--recon", action="store_true", help="with --test/--dev: decode the songs' true latents (no LM)")
@@ -150,11 +179,20 @@ def main():
     ap.add_argument("--wsb-manifest", default=WSB_MANIFEST); ap.add_argument("--wsb-sec-per-line", type=float, default=4.0)
     ap.add_argument("--wsb-style-field", action="store_true", help="put the WSB style text in the prompt's style: field "
                     "instead of the chat request (only for a checkpoint trained with suno94k, which has that field)")
+    ap.add_argument("--log-state", action="store_true", help="save <stem>.state.npy: per block x layer max|S| and 99.9th pct |S| of the WKV state")
+    ap.add_argument("--sane-tau", type=float, default=0.0, help="SANE (arXiv 2608.22354), inference only: S <- tau*tanh(S/tau) on every layer "
+                    "after each block's flow steps (the F rows read the uncompressed state, the next block the compressed one)")
+    ap.add_argument("--sane-calib", default="", help="per-layer tau from an earlier --log-state run: margin x the max|S| it saw in its first "
+                    "--sane-calib-sec seconds (the training range), so SANE only compresses growth beyond what the model saw in training")
+    ap.add_argument("--sane-calib-sec", type=float, default=300.0); ap.add_argument("--sane-margin", type=float, default=1.0)
     ap.add_argument("--decode-latents", action="store_true", help="only decode the <out>/*.lat.npy of an earlier run to .flac")
     args = ap.parse_args(); dev = "cuda"; out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
     torch.set_grad_enabled(False)
-    if args.decode_latents:
-        return decode_latents(out, sorted(p.name[:-len(".lat.npy")] for p in out.glob("*.lat.npy")))
+    if args.decode_latents:                                                 # fade the songs an --auto-dur run stopped
+        auto = {r["file"][:-5] for g in out.glob("gen*.json") for r in json.load(open(g))["songs"] if "auto" in r}
+        stems = sorted(p.name[:-len(".lat.npy")] for p in out.glob("*.lat.npy"))
+        return decode_latents(out, stems, {x: args.fade for x in stems if x in auto})
+    if args.auto_dur is None: args.auto_dur = 0.0 if (args.wsb or args.test or args.dev or args.recon) else 20.0
 
     if args.wsb:
         idx = set() if args.wsb == "all" else {int(x) for x in args.wsb.split(",")}
@@ -162,21 +200,26 @@ def main():
     elif args.test: songs = test_songs(args.test, args.max_sec)
     elif args.dev: songs = dev_songs(args.data, args.dev, args.max_sec)
     else:
-        lines = read_lyrics(args.lyrics) if args.lyrics and not args.instrumental else []
+        lines, lmarks = read_lyrics(args.lyrics, with_marks=True) if args.lyrics and not args.instrumental else ([], [])
+        if not args.suno_marks: lmarks = []
+        plines = None
+        if args.suno_marks:   # as tools/ingest_suno94k: inline "[ad-lib]" directives stay in the prompt text, not in the cursor letters
+            plines = lines; lines = [(t, " ".join(re.sub(r"\[[^\]]*\]", " ", x).split()) or x) for t, x in lines]
         tl = [t for t, _ in lines if t is not None]
         dur = args.dur or ((max(tl) + 20) if tl else 30 + 3 * len(lines))
         meta = dict(title=args.title, artists=args.artist, album=args.album, lang=args.lang, style=args.style,
                     is_live=True if args.live else None,     # not "false": suno94k (the only songs with style:) never has is_live
                     instrumental=args.instrumental)
-        songs = [dict(meta=meta, lines=lines, t1=[None] * len(lines), dur=dur, name=re.sub(r"\W+", "_", args.title or "song").strip("_")[:40] or "song")]
+        songs = [dict(meta=meta, lines=lines, plines=plines, marks=lmarks, t1=[None] * len(lines), dur=dur, name=re.sub(r"\W+", "_", args.title or "song").strip("_")[:40] or "song")]
     for k, s in enumerate(songs): s["k"] = k
     songs = songs[args.part::args.parts]; tag = f".part{args.part}" if args.parts > 1 else ""
     for s in songs:
         timed = not args.no_ts and all(t is not None for t, _ in s["lines"]) and bool(s["lines"])
         s["timed"] = timed
-        s["prompt"] = SP.build(s["meta"], [(t or 0.0, x) for t, x in (s.get("plines") or s["lines"])], s["dur"], None,
+        s["prompt"] = SP.build(s["meta"], [(t if t is not None else float(i), x) for i, (t, x) in enumerate(s.get("plines") or s["lines"])], 0.0 if args.no_dur else s["dur"], None,
                                p_ts=0.0 if timed and not args.no_prompt_ts else 1.0, req=s.get("request") or args.request, marks=s.get("marks") or ())
         s["NB"] = int(s["dur"] * RATE) // BLK
+        if args.auto_dur > 0 and s["lines"] and not args.recon: s["NB"] = int(args.max_sec * RATE) // BLK; s["auto"] = None   # cap; set at cursor end
     print(f"{len(songs)} songs, longest {max(s['dur'] for s in songs):.0f} s", flush=True)
     if args.recon: return recon(songs, out, tag, args)
     if not args.ckpt: ap.error("--ckpt is required unless --recon")
@@ -204,14 +247,22 @@ def main():
         cache = [{k: torch.cat([c[l][k] for c in caches] + [n[l][k] for n in nullc]) for k in caches[0][l]} for l in range(len(caches[0]))]
     print(f"prompts cached ({time.time() - t0:.0f}s), generating {NB} blocks x {args.steps} steps, cfg {args.cfg}", flush=True)
     z = torch.zeros(R, NB, D, device=dev); cs = np.zeros(R, np.int64); adv = np.zeros(R, np.int64)
+    traj = np.zeros((R, NB), np.int64); jump = [[0] * len(s["lines"]) for s in songs]   # cursor per block; letters skipped by timestamp jumps
     nullw = torch.full((R, W), NULL, dtype=torch.long, device=dev); nulla = torch.full((R,), M.max_adv, dtype=torch.long, device=dev)
-    G = None
+    G = None; L = len(cache); slog = np.zeros((NB, L, 2), np.float32) if args.log_state else None; tau = None
+    if args.sane_calib:
+        cal = np.load(args.sane_calib)[: int(args.sane_calib_sec * RATE) // BLK, :, 0]
+        tau = [float(x) * args.sane_margin for x in cal.max(0)]
+    elif args.sane_tau > 0: tau = [args.sane_tau] * L
+    if tau: print("SANE tau per layer:", " ".join(f"{x:.1f}" for x in tau), flush=True)
     for i in range(NB):
         tb = i * BLK / RATE
         for r, s in enumerate(songs):                                      # timestamps: jump to a line once its time has come
-            if s["timed"]:
+            if s["timed"] and not args.ts_no_jump:                          # --ts-no-jump: stamps only hold lines back
                 for k, (t, _) in enumerate(s["lines"]):
-                    if s["lstart"][k] is not None and t - args.lead <= tb and cs[r] < s["lstart"][k]: cs[r] = s["lstart"][k]
+                    if s["lstart"][k] is not None and t - args.lead <= tb and cs[r] < s["lstart"][k]:
+                        jump[r][k] += int(s["lstart"][k] - cs[r]); cs[r] = s["lstart"][k]
+            traj[r, i] = cs[r]
         Wc = torch.from_numpy(np.stack([windows(s["ids"], cs[r:r + 1], M.wb, M.wf)[0] for r, s in enumerate(songs)])).to(dev)
         WW = torch.cat([Wc, nullw]) if usecfg else Wc; zprev = None if i == 0 else two(z[:, i - 1])
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
@@ -236,34 +287,78 @@ def main():
                     v = M.step_velocity(two(x), ts[j].expand(RR), WW, AA, cache, zprev).float()
             x = x + (ts[j + 1] - ts[j]) * ((v[R:] + args.cfg * (v[:R] - v[R:])) if usecfg else v)
         z[:, i] = x; cs += a; adv += a
+        if slog is not None:
+            for l, cl in enumerate(cache):
+                Sa = cl["S"][0].abs().float(); slog[i, l] = (Sa.max().item(), torch.quantile(Sa.flatten()[::7], 0.999).item())
+        if tau:
+            for l, cl in enumerate(cache): cl["S"] = tau[l] * torch.tanh(cl["S"] / tau[l])
         if i % 100 == 0: print(f"block {i}/{NB} {time.time() - t0:.0f}s", flush=True)
+        if args.auto_dur > 0:                                               # cursor reached the end: OUTRO s more, then stop
+            for r, s in enumerate(songs):
+                if "auto" in s and s["auto"] is None and cs[r] >= len(s["ids"]):
+                    s["auto"] = round((i + 1) * BLK / RATE, 2); s["NB"] = min(s["NB"], i + 1 + int(args.auto_dur * RATE) // BLK)
+                    print(f"song {r}: cursor at the last letter at {s['auto']:.1f} s -> stop at {s['NB'] * BLK / RATE:.1f} s", flush=True)
+            if i + 1 >= max(s["NB"] for s in songs): break
+    for s in songs:
+        if "auto" in s: s["dur"] = round(s["NB"] * BLK / RATE, 2); s["fade"] = args.fade
     del M, cache, G; torch.cuda.empty_cache()
-    for r, s in enumerate(songs): s["adv"] = int(adv[r]); s["letters"] = len(s["ids"])
+    if slog is not None:
+        for s in songs: s["slog"] = slog[:s["NB"]]
+    for r, s in enumerate(songs):
+        s["adv"] = int(adv[r]); s["letters"] = len(s["ids"]); s["end_pos"] = int(cs[r]); s["skipped"] = int(sum(jump[r]))
+        s["sung"] = cursor_lines(s, traj[r, :s["NB"]], jump[r])
     write_songs(songs, [z[r, :s["NB"]].reshape(1, -1, 64) * lat_s + lat_m for r, s in enumerate(songs)], out, tag, args, step, t0)
+
+
+def cursor_lines(s, tr, jumps):
+    """per lyric line, from the cursor trajectory (position per 0.32 s block): t_in = first block at the line's first letter,
+    t_out = first block past its last letter (None: never), skipped = letters jumped over to reach this line at its timestamp
+    (the part of the previous line the model had not sung yet)"""
+    st = [x for x in s["lstart"] if x is not None] + [len(s["ids"])]; out = []; j = 0
+    sec = lambda b: round(float(b) * BLK / RATE, 2)
+    for k, (t, text) in enumerate(s["lines"]):
+        a = s["lstart"][k]
+        if a is None: out.append(dict(text=text, t=t, t_in=None, t_out=None, skipped=jumps[k])); continue
+        j += 1; e = st[j] - 1                                                # last position of the line (its BREAK / end)
+        bi, bo = np.nonzero(tr >= a)[0], np.nonzero(tr >= e)[0]
+        out.append(dict(text=text, t=t, t_in=sec(bi[0]) if len(bi) else None, t_out=sec(bo[0]) if len(bo) else None, skipped=jumps[k]))
+    return out
 
 
 def write_songs(songs, zs, out, tag, args, step, t0):
     """latents (<stem>.lat.npy, MSVAE scale) + prompt + gen json first, then decode: a decoder failure keeps the generation
     (re-decode with --decode-latents)"""
-    keep = ("k", "name", "file", "dur", "timed", "letters", "adv", "prompt", "wsb")
+    keep = ("k", "name", "file", "dur", "auto", "timed", "letters", "adv", "end_pos", "skipped", "sung", "prompt", "wsb", "fade")
     for s, zz in zip(songs, zs):
         stem = f"{s['k']:03d}_{s['name']}"; s["file"] = stem + ".flac"
         np.save(out / f"{stem}.lat.npy", zz[0].float().cpu().numpy()); (out / f"{stem}.txt").write_text(s["prompt"], encoding="utf-8")
+        if s.get("slog") is not None: np.save(out / f"{stem}.state.npy", s["slog"])
+        if s.get("sung"):                                                  # where the cursor actually was: an LRC of the generated song
+            (out / f"{stem}.cursor.lrc").write_text("".join(f"[{int(x['t_in'] // 60):02d}:{x['t_in'] % 60:05.2f}]{x['text']}\n"
+                                                        for x in s["sung"] if x["t_in"] is not None), encoding="utf-8")
     json.dump(dict(args=vars(args), ckpt_step=step, songs=[{**{k: s[k] for k in keep if k in s}, "lang": s["meta"].get("lang"),
                "title": s["meta"].get("title"), "artists": s["meta"].get("artists"),
                "lines": [dict(t0=t, t1=t1, text=x) for (t, x), t1 in zip(s["lines"], s["t1"])]} for s in songs]),
               open(out / f"gen{tag}.json", "w"), indent=1, ensure_ascii=False)
     print(f"latents saved ({time.time() - t0:.0f}s), decoding", flush=True)
-    decode_latents(out, [s["file"][:-5] for s in songs])
+    decode_latents(out, [s["file"][:-5] for s in songs], {s["file"][:-5]: s["fade"] for s in songs if s.get("fade")})
     print(f"done {len(songs)} songs in {time.time() - t0:.0f}s -> {out}", flush=True)
 
 
-def decode_latents(out, stems):
+def fade_out(y, sec, sr):
+    """half-cosine fade of the last sec seconds of y (T, ch): --auto-dur stops mid-music, this turns the cut into an ending"""
+    n = min(len(y), int(sec * sr))
+    if n > 0: y[-n:] *= (0.5 + 0.5 * np.cos(np.linspace(0, np.pi, n, dtype=np.float32)))[:, None]
+    return y
+
+
+def decode_latents(out, stems, fades=None):
     from vae.msvae import MSVAE
     V = MSVAE("cuda", amp=True)
     for stem in stems:
         zz = torch.from_numpy(np.load(out / f"{stem}.lat.npy"))[None].cuda()
         y = V.decode(zz)[0].float().cpu().numpy().T
+        if (fades or {}).get(stem): y = fade_out(y, fades[stem], V.out_sr)
         sf.write(out / f"{stem}.flac", np.clip(y, -1, 1), V.out_sr, subtype="PCM_16")
 
 
