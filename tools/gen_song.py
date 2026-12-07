@@ -12,8 +12,9 @@ lyrics : romanised letters (vae.data) per line, lines joined by a space = the tr
          --marks: vae/lyric_marks.song_ids, punctuation / bracket marks and BREAK between lines). With timestamps the
          cursor jumps to a line's first letter when its start time is reached and cannot enter the next line early
          (--ts-no-jump: no jump, nothing skipped; a stamp is only a "not before" and lines may start late).
-sampler: incremental (LiuBaiH.cache_init / step_hidden / step_velocity), Euler --steps, CFG --cfg on the flow velocity
-         against the null prompt + NULL cursor (two rows per song); cursor advance sampled from the advance head.
+sampler: incremental (LiuBaiH.cache_init / step_hidden / step_velocity), Euler --steps on the conditional flow velocity
+         (default: no CFG, one row per song); --cfg X adds CFG against the null prompt + NULL cursor (two rows per song).
+         Cursor advance sampled from the advance head.
          or --test FILE: a fixed song list (data/song_test16.json: id, shard, j), split over GPUs with --part i --parts n
          (one process per GPU, songs i, i+n, ...); --recon decodes those songs' true MSVAE latents instead (score ceiling).
 out    : <out>/<k>_<slug>.flac (48 kHz stereo) + .txt (the prompt) + gen[.part<i>].json (settings, timed lines, advance totals)
@@ -160,10 +161,10 @@ def main():
     ap.add_argument("--fade", type=float, default=4.0, help="s of cosine fade-out on the decoded audio of songs whose length "
                     "--auto-dur set (its stop or the --max-sec cap); 0 = hard cut. Also applied by --decode-latents (from gen*.json)")
     ap.add_argument("--no-prompt-ts", action="store_true", help="drop timestamps from the prompt text only; the cursor still follows them")
-    ap.add_argument("--cfg", type=float, default=1.0); ap.add_argument("--steps", type=int, default=24)
-    ap.add_argument("--cfg1-skip-null", action="store_true", help="with --cfg 1: drop the (cancelled) null rows, batch R not 2R. "
-                    "No speedup for a few songs (bandwidth-bound: batch 1-8 cost the same); helps at ~16+ songs. bf16 batch-size "
-                    "drift changes the sampled cursor, so the same seed gives a different song than without the flag")
+    ap.add_argument("--cfg", type=float, default=None, help="classifier-free guidance scale. Default: no CFG, the conditional "
+                    "velocity only (no null-prompt rows). Any value, 1 included, runs cond + null rows: --cfg 1 reproduces runs made "
+                    "before this default (bf16 batch-size drift: same seed, different song than without --cfg)")
+    ap.add_argument("--steps", type=int, default=24)
     ap.add_argument("--adv-temp", type=float, default=1.0); ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--lead", type=float, default=0.16, help="s before a line's timestamp at which the cursor may enter it")
     ap.add_argument("--ts-no-jump", action="store_true", help="timed: never jump the cursor to a line at its stamp (no letters "
@@ -236,7 +237,7 @@ def main():
     vocab = M.emb.num_embeddings
     R = len(songs); NB = max(s["NB"] for s in songs); D = M.D; W = M.wb + M.wf
     gen = torch.Generator(device=dev).manual_seed(args.seed); ts = torch.linspace(0, 1, args.steps + 1, device=dev)
-    usecfg = args.cfg != 1.0 or not args.cfg1_skip_null                  # off: cfg 1 = conditional velocity only, no null rows
+    usecfg = args.cfg is not None                                        # None: conditional velocity only, no null rows
     two = (lambda x: torch.cat([x, x])) if usecfg else (lambda x: x); RR = 2 * R if usecfg else R
     t0 = time.time()
     with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
@@ -245,7 +246,7 @@ def main():
         nulls = {q: M.cache_init(1, dev, torch.tensor([SP.encode(SP.null_prompt(q))], device=dev) % vocab) for q in dict.fromkeys(reqs)} if usecfg else {}
         nullc = [nulls[q] for q in reqs] if usecfg else []
         cache = [{k: torch.cat([c[l][k] for c in caches] + [n[l][k] for n in nullc]) for k in caches[0][l]} for l in range(len(caches[0]))]
-    print(f"prompts cached ({time.time() - t0:.0f}s), generating {NB} blocks x {args.steps} steps, cfg {args.cfg}", flush=True)
+    print(f"prompts cached ({time.time() - t0:.0f}s), generating {NB} blocks x {args.steps} steps, cfg {args.cfg if usecfg else 'off'}", flush=True)
     z = torch.zeros(R, NB, D, device=dev); cs = np.zeros(R, np.int64); adv = np.zeros(R, np.int64)
     traj = np.zeros((R, NB), np.int64); jump = [[0] * len(s["lines"]) for s in songs]   # cursor per block; letters skipped by timestamp jumps
     nullw = torch.full((R, W), NULL, dtype=torch.long, device=dev); nulla = torch.full((R,), M.max_adv, dtype=torch.long, device=dev)
