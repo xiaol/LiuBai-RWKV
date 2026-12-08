@@ -5,7 +5,8 @@ MSVAE latents block by block (0.32 s) -> 48 kHz stereo. No audio prompt.
 inputs : either one song from flags (--lyrics FILE: .lrc "[mm:ss.xx] text" lines or plain text, one sung line per line;
          --title --artist --album --lang ISO-639-3 --live --style "dream pop, female vocals, slow" (Suno-style tag line,
          learned from suno94k); --dur seconds, default last timestamp + 20 s or 30 s + 3 s/line; with lyrics the generated
-         length is --auto-dur by default: cursor end + 20 s, then a --fade 4 s fade-out)
+         length is --auto-dur by default: cursor end + 40 s; the audio is cut where the model fades the song out itself
+         (--end-db / --end-hold), else a --fade 4 s fade-out)
          or --dev N: the first N held-out dev songs of the precomputed shards (their metadata + timed lyrics, length capped
          at --max-sec), for listening tests. --no-ts drops the timestamps (prompt without times, free cursor timing).
 lyrics : romanised letters (vae.data) per line, lines joined by a space = the training cursor string (checkpoints trained with
@@ -146,8 +147,9 @@ def main():
     ap.add_argument("--lyrics", default=""); ap.add_argument("--title", default=""); ap.add_argument("--artist", default="")
     ap.add_argument("--album", default=""); ap.add_argument("--lang", default=""); ap.add_argument("--live", action="store_true"); ap.add_argument("--instrumental", action="store_true", help="no vocals (prompt instrumental: true, no lyrics)")
     ap.add_argument("--style", default="", help="style caption, Suno tag-line style: 'dream pop, female vocals, slow, warm'")
-    ap.add_argument("--suno-marks", action="store_true", help="keep the lyric file's bracket-only lines ([Verse 1], [Chorus], "
-                    "[male tenor vocals]) as prompt marks, as suno94k songs had them (not sung: no cursor letters)")
+    ap.add_argument("--suno-marks", action=argparse.BooleanOptionalAction, default=True, help="keep the lyric file's bracket-only "
+                    "lines ([Verse 1], [Chorus], [male tenor vocals]) as prompt marks, as suno94k songs had them (not sung: no cursor "
+                    "letters); inline [ad-lib] stays in the prompt, out of the cursor. Default on; --no-suno-marks drops bracket lines")
     ap.add_argument("--dur", type=float, default=0.0)
     ap.add_argument("--no-dur", action="store_true", help="leave dur: out of the prompt (training drops it with p_field 0.3): the model "
                     "paces the lyrics without a length target; --dur then only sets how many seconds are generated")
@@ -157,9 +159,13 @@ def main():
     ap.add_argument("--auto-dur", type=float, default=None, metavar="OUTRO", help="the length follows the cursor, not "
                     "--dur: generate until the cursor has started the last lyric letter, then OUTRO more seconds (cap --max-sec). "
                     "--dur still goes into the prompt unless --no-dur; the same seed gives the same song up to the stop. "
-                    "Default: 20 for a song from flags (--lyrics), 0 = off for --dev / --test / --wsb / --recon")
+                    "Default: 40 for a song from flags (--lyrics), 0 = off for --dev / --test / --wsb / --recon")
     ap.add_argument("--fade", type=float, default=4.0, help="s of cosine fade-out on the decoded audio of songs whose length "
                     "--auto-dur set (its stop or the --max-sec cap); 0 = hard cut. Also applied by --decode-latents (from gen*.json)")
+    ap.add_argument("--end-db", type=float, default=-45.0, help="auto-dur songs: after the cursor's last letter, cut the decoded "
+                    "audio where it stays below this dBFS for --end-hold s (the model ended the song itself: it has no stop token, "
+                    "so the OUTRO would otherwise be dead air), with a short fade; no such stretch -> full OUTRO + --fade. 0 = off")
+    ap.add_argument("--end-hold", type=float, default=2.0)
     ap.add_argument("--no-prompt-ts", action="store_true", help="drop timestamps from the prompt text only; the cursor still follows them")
     ap.add_argument("--cfg", type=float, default=None, help="classifier-free guidance scale. Default: no CFG, the conditional "
                     "velocity only (no null-prompt rows). Any value, 1 included, runs cond + null rows: --cfg 1 reproduces runs made "
@@ -190,10 +196,13 @@ def main():
     args = ap.parse_args(); dev = "cuda"; out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
     torch.set_grad_enabled(False)
     if args.decode_latents:                                                 # fade the songs an --auto-dur run stopped
-        auto = {r["file"][:-5] for g in out.glob("gen*.json") for r in json.load(open(g))["songs"] if "auto" in r}
         stems = sorted(p.name[:-len(".lat.npy")] for p in out.glob("*.lat.npy"))
-        return decode_latents(out, stems, {x: args.fade for x in stems if x in auto})
-    if args.auto_dur is None: args.auto_dur = 0.0 if (args.wsb or args.test or args.dev or args.recon) else 20.0
+        ends = {r["file"][:-5]: dict(fade=args.fade, auto=r["auto"], db=args.end_db, hold=args.end_hold)
+                for g in out.glob("gen*.json") for r in json.load(open(g))["songs"] if "auto" in r}
+        cut = decode_latents(out, stems, ends)
+        for g in out.glob("gen*.json"): record_ends(g, cut)
+        return
+    if args.auto_dur is None: args.auto_dur = 0.0 if (args.wsb or args.test or args.dev or args.recon) else 40.0
 
     if args.wsb:
         idx = set() if args.wsb == "all" else {int(x) for x in args.wsb.split(",")}
@@ -342,7 +351,8 @@ def write_songs(songs, zs, out, tag, args, step, t0):
                "lines": [dict(t0=t, t1=t1, text=x) for (t, x), t1 in zip(s["lines"], s["t1"])]} for s in songs]),
               open(out / f"gen{tag}.json", "w"), indent=1, ensure_ascii=False)
     print(f"latents saved ({time.time() - t0:.0f}s), decoding", flush=True)
-    decode_latents(out, [s["file"][:-5] for s in songs], {s["file"][:-5]: s["fade"] for s in songs if s.get("fade")})
+    ends = {s["file"][:-5]: dict(fade=s["fade"], auto=s.get("auto"), db=args.end_db, hold=args.end_hold) for s in songs if "auto" in s}
+    record_ends(out / f"gen{tag}.json", decode_latents(out, [s["file"][:-5] for s in songs], ends))
     print(f"done {len(songs)} songs in {time.time() - t0:.0f}s -> {out}", flush=True)
 
 
@@ -353,14 +363,45 @@ def fade_out(y, sec, sr):
     return y
 
 
-def decode_latents(out, stems, fades=None):
+def model_end(y, sr, after, db, hold, win=0.4, hop=0.1):
+    """first time >= after (s) where the audio's win-s RMS stays below db dBFS for hold s: the model has faded the song out
+    by itself. Returns that time, or None (still playing to the end)"""
+    w, h = int(win * sr), int(hop * sr); m = y.mean(1) if y.ndim > 1 else y
+    if len(m) < w: return None
+    c = np.concatenate([[0.0], np.cumsum(m.astype(np.float64) ** 2)])
+    st = np.arange(0, len(m) - w + 1, h); lv = 10 * np.log10((c[st + w] - c[st]) / w + 1e-12)
+    need = max(1, int(round(hold / hop))); run = 0
+    for k in np.nonzero(st >= int(after * sr))[0]:
+        run = run + 1 if lv[k] < db else 0
+        if run >= need: return float(st[k - need + 1]) / sr
+    return None
+
+
+def decode_latents(out, stems, ends=None):
+    """ends: stem -> dict(fade, auto, db, hold) for --auto-dur songs: cut at the model's own end (model_end after the cursor's
+    last letter, + 0.5 s, 0.5 s fade) or else fade the last `fade` s. Returns stem -> cut time (s) for the songs that were cut"""
     from vae.msvae import MSVAE
-    V = MSVAE("cuda", amp=True)
+    V = MSVAE("cuda", amp=True); cut = {}
     for stem in stems:
         zz = torch.from_numpy(np.load(out / f"{stem}.lat.npy"))[None].cuda()
-        y = V.decode(zz)[0].float().cpu().numpy().T
-        if (fades or {}).get(stem): y = fade_out(y, fades[stem], V.out_sr)
+        y = V.decode(zz)[0].float().cpu().numpy().T; e = (ends or {}).get(stem)
+        if e:
+            t = model_end(y, V.out_sr, e["auto"], e["db"], e["hold"]) if e.get("db") and e.get("auto") is not None else None
+            if t is not None and t + 0.5 < len(y) / V.out_sr:
+                y = fade_out(y[:int((t + 0.5) * V.out_sr)], 0.5, V.out_sr); cut[stem] = round(t + 0.5, 2)
+                print(f"{stem}: model ended the song (< {e['db']:g} dBFS for {e['hold']:g} s) -> cut at {cut[stem]:.1f} s", flush=True)
+            elif e.get("fade"): y = fade_out(y, e["fade"], V.out_sr)
         sf.write(out / f"{stem}.flac", np.clip(y, -1, 1), V.out_sr, subtype="PCM_16")
+    return cut
+
+
+def record_ends(g, cut):
+    """write the decode cut times into a gen json: "end" = audio length after the cut (the latents keep the full outro)"""
+    J = json.load(open(g)); hit = False
+    for r in J["songs"]:
+        st = r["file"][:-5]
+        if r.get("auto") is not None: r["end"] = cut.get(st, r["dur"]); hit = True
+    if hit: json.dump(J, open(g, "w"), indent=1, ensure_ascii=False)
 
 
 def recon(songs, out, tag, args):
