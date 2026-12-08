@@ -1565,7 +1565,7 @@
  ],
  "grid": [
   {
-   "run": "no CFG",
+   "run": "no CFG, 16-row batch",
    "temp": 0.7,
    "n": 8,
    "badness": 0.4232129478672545,
@@ -1575,7 +1575,7 @@
    "lyrics_end": 209.96
   },
   {
-   "run": "no CFG",
+   "run": "no CFG, 16-row batch",
    "temp": 1.0,
    "n": 8,
    "badness": 0.45628238241062935,
@@ -1583,6 +1583,66 @@
    "rushed": 7,
    "maxline": 18.199999999999996,
    "lyrics_end": 179.60000000000002
+  },
+  {
+   "run": "no CFG, 48-row batch",
+   "temp": 0.1,
+   "n": 8,
+   "badness": 2.0558717667673267,
+   "bad_rows": 8,
+   "rushed": 51,
+   "maxline": 51.32,
+   "lyrics_end": 216.44
+  },
+  {
+   "run": "no CFG, 48-row batch",
+   "temp": 0.4,
+   "n": 8,
+   "badness": 1.4138212589342998,
+   "bad_rows": 4,
+   "rushed": 42,
+   "maxline": 15.0,
+   "lyrics_end": 196.8
+  },
+  {
+   "run": "no CFG, 48-row batch",
+   "temp": 0.7,
+   "n": 8,
+   "badness": 1.267915053800579,
+   "bad_rows": 5,
+   "rushed": 35,
+   "maxline": 29.120000000000005,
+   "lyrics_end": 199.72
+  },
+  {
+   "run": "no CFG, 48-row batch",
+   "temp": 1.0,
+   "n": 8,
+   "badness": 0.5814093946756287,
+   "bad_rows": 3,
+   "rushed": 9,
+   "maxline": 16.439999999999998,
+   "lyrics_end": 173.04000000000002
+  },
+  {
+   "run": "no CFG, 48-row batch",
+   "temp": 1.3,
+   "n": 8,
+   "badness": 1.4193758199344502,
+   "bad_rows": 7,
+   "rushed": 84,
+   "maxline": 9.84,
+   "lyrics_end": 119.64
+  },
+  {
+   "run": "no CFG, 48-row batch",
+   "temp": 1.6,
+   "n": 8,
+   "badness": 1.6895859798885966,
+   "bad_rows": 8,
+   "rushed": 120,
+   "maxline": 5.320000000000002,
+   "lyrics_end": 80.24000000000001
   },
   {
    "run": "cfg 1.5",

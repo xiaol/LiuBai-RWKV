@@ -47,10 +47,16 @@ Checkpoint M_ema_s310000.pt (step 310000), 24 flow steps, MSVAE decode, one batc
 The song stops 40 s after the cursor reaches the last letter, or earlier where the model fades out by itself.</p>
 <p>The highlighted line is where the <b>cursor</b> was (the lyric position the model conditions on), not an ASR transcript; the right-hand
 number is how long the cursor stayed on the line. Click a line to jump there. Line 1 includes the intro.</p>
-<p>These are the new gen_song.py defaults (2026-12-08). Cursor-only scores: whether the sung words match the lyrics is not measured here.</p></section>
+<p>These are the new gen_song.py defaults (2026-12-08). Without CFG, use adv-temp 1: low temperatures stall there. Cursor-only scores: whether the sung words match the lyrics is not measured here.</p></section>
 <section class='head'><h2>Why these settings</h2><p>Same prompt, 8 seeds per cell, one batch per CFG setting. Badness is the cursor score from <code>gen_song.py --seeds</code> (lower is better): unfinished lyrics, rushed lines (under 40 ms per letter), long stalls, erratic pace. A row counts as bad above 0.5.</p><div class='tw'><table><tr><th>run</th><th>adv-temp</th><th>mean badness</th><th>bad rows</th><th>rushed lines</th><th>mean longest line</th><th>lyrics end</th></tr>
-<tr><td>no CFG</td><td>0.7</td><td>0.42</td><td>3/8</td><td>3</td><td>19.8 s</td><td>210 s</td></tr>
-<tr><td>no CFG</td><td>1</td><td>0.46</td><td>3/8</td><td>7</td><td>18.2 s</td><td>180 s</td></tr>
+<tr><td>no CFG, 16-row batch</td><td>0.7</td><td>0.42</td><td>3/8</td><td>3</td><td>19.8 s</td><td>210 s</td></tr>
+<tr><td>no CFG, 16-row batch</td><td>1</td><td>0.46</td><td>3/8</td><td>7</td><td>18.2 s</td><td>180 s</td></tr>
+<tr><td>no CFG, 48-row batch</td><td>0.1</td><td>2.06</td><td>8/8</td><td>51</td><td>51.3 s</td><td>216 s</td></tr>
+<tr><td>no CFG, 48-row batch</td><td>0.4</td><td>1.41</td><td>4/8</td><td>42</td><td>15.0 s</td><td>197 s</td></tr>
+<tr><td>no CFG, 48-row batch</td><td>0.7</td><td>1.27</td><td>5/8</td><td>35</td><td>29.1 s</td><td>200 s</td></tr>
+<tr><td>no CFG, 48-row batch</td><td>1</td><td>0.58</td><td>3/8</td><td>9</td><td>16.4 s</td><td>173 s</td></tr>
+<tr><td>no CFG, 48-row batch</td><td>1.3</td><td>1.42</td><td>7/8</td><td>84</td><td>9.8 s</td><td>120 s</td></tr>
+<tr><td>no CFG, 48-row batch</td><td>1.6</td><td>1.69</td><td>8/8</td><td>120</td><td>5.3 s</td><td>80 s</td></tr>
 <tr><td>cfg 1.5</td><td>0.1</td><td>0.09</td><td>0/8</td><td>0</td><td>7.5 s</td><td>168 s</td></tr>
 <tr class='pick'><td>cfg 1.5</td><td>0.4</td><td>0.16</td><td>0/8</td><td>0</td><td>10.2 s</td><td>173 s</td></tr>
 <tr><td>cfg 1.5</td><td>0.7</td><td>0.13</td><td>0/8</td><td>0</td><td>9.0 s</td><td>166 s</td></tr>
