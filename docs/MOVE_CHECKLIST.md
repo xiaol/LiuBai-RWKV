@@ -153,6 +153,9 @@ came from a second job taking memory at a resume.
 
 The NFS export is the single copy of the latent data (2.0 TB) and of `dcp/`.
 2 TB is not worth re-precomputing (the audio phase alone took a week of the four
-GPUs at ~155× realtime), but `dcp/` is genuinely irreplaceable. A nightly rsync
-of `dcp/ config.json seen/` (85 GB) to local disk or object storage is cheap
-insurance against the NFS server, not against this host.
+GPUs at ~155× realtime), and `dcp/` is the only resumable state.
+
+**No separate checkpoint backup, by decision (2026-12-08):** the mounted disk is
+the durability layer for both the run and the data. That is the whole risk model
+— it protects against a crash or migration of the training host, not against
+loss of the NFS server itself.
