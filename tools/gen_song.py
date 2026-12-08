@@ -19,6 +19,10 @@ sampler: incremental (LiuBaiH.cache_init / step_hidden / step_velocity), Euler -
          or --test FILE: a fixed song list (data/song_test16.json: id, shard, j), split over GPUs with --part i --parts n
          (one process per GPU, songs i, i+n, ...); --recon decodes those songs' true MSVAE latents instead (score ceiling).
 out    : <out>/<k>_<slug>.flac (48 kHz stereo) + .txt (the prompt) + gen[.part<i>].json (settings, timed lines, advance totals)
+seeds  : --seeds "0,1,2" / "0-7" / "8" (= 0..7) generates several seeds of the same prompt in ONE batch (one row per seed;
+         the flow step is weight-bound, so 8 seeds cost ~one seed's time). Each row draws its noise and cursor advance
+         from its own generator, so seed N in the batch uses the same noise as a single --seed N run (matmul rounding may
+         still move the sampled cursor: bf16 batch-size drift). A ranking is printed at the end; gen json records "seed".
 speed  : step_velocity runs as a CUDA-graph replay from block 1 on (vae/graph_step.py; --no-graph = eager, ~2x slower)
 usage  : venvs/yue2/bin/python tools/gen_song.py --ckpt out/liubai_song/s1/M_ema_s10000.pt --out out/gen/s1_10k --dev 8
 """
@@ -32,7 +36,7 @@ from vae.data import romanise, encode_text  # noqa: E402
 from vae.cursor_lm import windows, NULL  # noqa: E402
 from vae.align_words import SPACE  # noqa: E402
 from vae import lyric_marks as LM  # noqa: E402
-from vae.cursor_lm import N_MARK  # noqa: E402
+from vae.cursor_lm import N_MARK, N_CTC  # noqa: E402
 from vae import song_prompt as SP  # noqa: E402
 from vae.graph_step import GraphedVelocity  # noqa: E402
 
@@ -110,26 +114,38 @@ def test_songs(path, max_sec):
 
 
 WSB_MANIFEST = "/models/rwkv-music/data/wsb/WildSongBench/benchmark/reproduction_manifest.jsonl"
+WSB_TARGETS = "/models/rwkv-music/evalers/wsb_metrics/data/evaluation_targets.jsonl"
 WSB_LANG = {"zh": "cmn", "en": "eng"}
+WSB_TAGS = {"mandarin": "cmn", "cantonese": "yue", "english": "eng", "japanese": "jpn", "korean": "kor"}
 
 
-def wsb_songs(path, idx, sec_per_line, max_sec, style_field=False):
+def wsb_lang(style):
+    """'搞怪,Male Vocals,Mandarin' -> 'cmn' (only when evaluation_targets is not available)"""
+    for t in str(style).replace(",", " ").split():
+        if t.lower() in WSB_TAGS: return WSB_TAGS[t.lower()]
+    return ""
+
+
+def wsb_songs(path, idx, sec_per_line, max_sec, style_field=False, targets=WSB_TARGETS):
     """WildSongBench prompts (benchmark/reproduction_manifest.jsonl: style) -> untimed songs. The sung lines are the frozen
     WSB `reference_lyrics` (wsb_metrics/data/evaluation_targets.jsonl = exactly what PER is scored against: section tags,
     emoji and stage directions removed, bracketed backing vocals kept as text); YuE2 itself gets the raw lyrics with tags,
     our cursor model has no use for tags. The style text becomes the chat request (honest zero-shot conditioning for a
     checkpoint trained before suno94k, which had no style field) or, with --wsb-style-field, the prompt's style: field,
-    which is what a suno94k-trained checkpoint saw. lang from the WSB target, length = sec_per_line per line + 20 s,
-    capped at max_sec."""
-    T = {r["prompt_index"]: r for r in map(json.loads, open("/models/rwkv-music/evalers/wsb_metrics/data/evaluation_targets.jsonl", encoding="utf-8"))}
+    which is what a suno94k-trained checkpoint saw. lang from the WSB target (or the style tag when the targets bundle is
+    absent: the manifest's own `lyrics` are used then), length = sec_per_line per line + 20 s, capped at max_sec."""
+    T = ({r["prompt_index"]: r for r in map(json.loads, open(targets, encoding="utf-8"))} if targets and Path(targets).is_file() else {})
+    if not T: print(f"wsb: {targets} not found -> lyrics/language from the manifest", flush=True)
     out = []
     for r in map(json.loads, open(path, encoding="utf-8")):
         i = r["prompt_index"]
         if idx and i not in idx: continue
-        lines = [(None, x.strip()) for x in T[i]["reference_lyrics"].splitlines() if x.strip()]
+        t = T.get(i) or {}
+        lines = [(None, x.strip()) for x in (t.get("reference_lyrics") or r["lyrics"]).splitlines() if x.strip()]
         dur = min(max_sec, 20.0 + sec_per_line * len(lines))
         style = " ".join(r["style"].split())
-        meta = dict(lang=WSB_LANG.get(T[i]["lang"], ""), style=style if style_field else "")
+        meta = dict(lang=WSB_LANG.get(t.get("lang"), WSB_LANG.get(t.get("lang", ""), "")) or wsb_lang(style),
+                    style=style if style_field else "")
         out.append(dict(meta=meta, lines=lines, t1=[None] * len(lines), dur=dur, name=f"wsb{i:03d}", wsb=i,
                         request=None if style_field else style))
     return out
@@ -140,6 +156,21 @@ def prompt_ids(prompt, max_tok):
     ids = SP.encode(prompt)
     if len(ids) > max_tok: tail = SP.encode("\n\n" + SP.THINK); ids = ids[:max_tok - len(tail)] + tail
     return ids
+
+
+def parse_seeds(txt):
+    """'0,1,2' / '0-7' -> that list; a bare 'N' -> 0..N-1 (a single seed is --seed); '' -> None"""
+    txt = (txt or "").replace(" ", "")
+    if not txt: return None
+    if txt.isdigit(): return list(range(int(txt))) or None
+    out = []
+    for part in txt.split(","):
+        if not part: continue
+        if "-" in part:
+            a, b = part.split("-", 1); out += list(range(int(a), int(b) + 1))
+        elif part.isdigit(): out.append(int(part))
+        else: raise SystemExit(f"--seeds: bad entry {part!r}")
+    return out or None
 
 
 def main():
@@ -167,11 +198,16 @@ def main():
                     "so the OUTRO would otherwise be dead air), with a short fade; no such stretch -> full OUTRO + --fade. 0 = off")
     ap.add_argument("--end-hold", type=float, default=2.0)
     ap.add_argument("--no-prompt-ts", action="store_true", help="drop timestamps from the prompt text only; the cursor still follows them")
-    ap.add_argument("--cfg", type=float, default=None, help="classifier-free guidance scale. Default: no CFG, the conditional "
+    ap.add_argument("--cfg", type=str, default=None, help="classifier-free guidance scale. Default: no CFG, the conditional "
                     "velocity only (no null-prompt rows). Any value, 1 included, runs cond + null rows: --cfg 1 reproduces runs made "
-                    "before this default (bf16 batch-size drift: same seed, different song than without --cfg)")
+                    "before this default (bf16 batch-size drift: same seed, different song than without --cfg). With --seeds a "
+                    "comma list sets one scale per row: --seeds 0,0 --cfg 1,3 holds the seed and varies the guidance")
     ap.add_argument("--steps", type=int, default=24)
-    ap.add_argument("--adv-temp", type=float, default=1.0); ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--adv-temp", type=float, default=0.7, help="temperature of the cursor advance sample (default 0.7: softer "
+                    "than 1.0, fewer stall-then-rush trajectories); 1 = the raw head distribution"); ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--seeds", default="", help="generate several seeds of this song as rows of ONE batch ('0,1,2', '0-7', or a count "
+                    "N = 0..N-1): the flow step is weight-bound, so this is ~free per extra seed. A ranking (finished, skipped, "
+                    "longest line, rate spread) is printed at the end; the picks should be re-run alone if a bit-exact song is needed")
     ap.add_argument("--lead", type=float, default=0.16, help="s before a line's timestamp at which the cursor may enter it")
     ap.add_argument("--ts-no-jump", action="store_true", help="timed: never jump the cursor to a line at its stamp (no letters "
                     "skipped); stamps only stop a line from starting early, so a lagging model starts later lines late")
@@ -184,6 +220,8 @@ def main():
     ap.add_argument("--wsb", default="", help="WildSongBench prompts: 'all' or comma list of prompt indices (0-191); songs carry "
                     "`wsb` for tools/wsb/score.py. Seed per WSB candidate: use --seed 831001 / 831019 for candidates 0 / 1")
     ap.add_argument("--wsb-manifest", default=WSB_MANIFEST); ap.add_argument("--wsb-sec-per-line", type=float, default=4.0)
+    ap.add_argument("--wsb-targets", default=WSB_TARGETS, help="the bundle's evaluation_targets.jsonl (reference lyrics + lang); "
+                    "when the file is absent the manifest's own `lyrics` and the style tag are used")
     ap.add_argument("--wsb-style-field", action="store_true", help="put the WSB style text in the prompt's style: field "
                     "instead of the chat request (only for a checkpoint trained with suno94k, which has that field)")
     ap.add_argument("--log-state", action="store_true", help="save <stem>.state.npy: per block x layer max|S| and 99.9th pct |S| of the WKV state")
@@ -206,7 +244,7 @@ def main():
 
     if args.wsb:
         idx = set() if args.wsb == "all" else {int(x) for x in args.wsb.split(",")}
-        songs = wsb_songs(args.wsb_manifest, idx, args.wsb_sec_per_line, args.max_sec, args.wsb_style_field)
+        songs = wsb_songs(args.wsb_manifest, idx, args.wsb_sec_per_line, args.max_sec, args.wsb_style_field, args.wsb_targets)
     elif args.test: songs = test_songs(args.test, args.max_sec)
     elif args.dev: songs = dev_songs(args.data, args.dev, args.max_sec)
     else:
@@ -221,6 +259,17 @@ def main():
                     is_live=True if args.live else None,     # not "false": suno94k (the only songs with style:) never has is_live
                     instrumental=args.instrumental)
         songs = [dict(meta=meta, lines=lines, plines=plines, marks=lmarks, t1=[None] * len(lines), dur=dur, name=re.sub(r"\W+", "_", args.title or "song").strip("_")[:40] or "song")]
+    seeds = parse_seeds(args.seeds)
+    cfgs = [float(x) for x in str(args.cfg).replace(" ", "").split(",")] if args.cfg is not None else []
+    if seeds:
+        if len(songs) != 1:
+            ap.error(f"--seeds needs exactly one song, got {len(songs)} (give one --wsb index / one --test entry)")
+        if len(cfgs) > 1 and len(cfgs) != len(seeds):
+            ap.error(f"--cfg has {len(cfgs)} scales for {len(seeds)} seeds")
+        tagc = (lambda i: f"_g{cfgs[i]:g}".replace(".", "p")) if len(cfgs) > 1 else (lambda i: "")
+        songs = [dict(songs[0], seed=sd, name=f"{songs[0]['name']}_s{sd}{tagc(i)}",
+                      **({"cfg": cfgs[i]} if len(cfgs) > 1 else {})) for i, sd in enumerate(seeds)]
+        print(f"batch seeds: {seeds}" + (f" cfg {cfgs}" if cfgs else ""), flush=True)
     for k, s in enumerate(songs): s["k"] = k
     songs = songs[args.part::args.parts]; tag = f".part{args.part}" if args.parts > 1 else ""
     for s in songs:
@@ -245,12 +294,27 @@ def main():
     lat_m, lat_s = sd["lat_m"].to(dev), sd["lat_s"].to(dev); step = sd.get("step"); del sd
     vocab = M.emb.num_embeddings
     R = len(songs); NB = max(s["NB"] for s in songs); D = M.D; W = M.wb + M.wf
-    gen = torch.Generator(device=dev).manual_seed(args.seed); ts = torch.linspace(0, 1, args.steps + 1, device=dev)
+    gen = torch.Generator(device=dev).manual_seed(args.seed)
+    gens = [torch.Generator(device=dev).manual_seed(int(s.get("seed", args.seed))) for s in songs] if seeds else None; ts = torch.linspace(0, 1, args.steps + 1, device=dev)
     usecfg = args.cfg is not None                                        # None: conditional velocity only, no null rows
+    gvec = cfgs
+    if len(gvec) > 1 and len(gvec) != R: ap.error(f"--cfg has {len(gvec)} scales for {R} rows (it must match --seeds)")
+    guide = torch.tensor(gvec, device=dev)[:, None] if len(gvec) > 1 else (gvec[0] if gvec else 0.0)
     two = (lambda x: torch.cat([x, x])) if usecfg else (lambda x: x); RR = 2 * R if usecfg else R
     t0 = time.time()
     with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-        caches = [M.cache_init(1, dev, torch.tensor([prompt_ids(s["prompt"], ta.get("max_tok", 1536))], device=dev) % vocab) for s in songs]
+        pids = [torch.tensor([prompt_ids(s["prompt"], ta.get("max_tok", 1536))], device=dev) % vocab for s in songs]
+        key = lambda p: p.cpu().numpy().tobytes()                        # one prompt pass per distinct prompt (batch seeds share it)
+        first, count = {}, {}
+        for p in pids: first.setdefault(key(p), p); count[key(p)] = count.get(key(p), 0) + 1
+        base = {}
+        for k, p in first.items():
+            c = M.cache_init(1, dev, p); n = count[k]
+            base[k] = c if n == 1 else [{kk: v.expand(n, *v.shape[1:]).contiguous() for kk, v in cl.items()} for cl in c]
+        seen, caches = {}, []
+        for p in pids:                                                   # each song takes its own row of the shared prompt pass
+            k = key(p); i = seen.get(k, 0); seen[k] = i + 1
+            caches.append(base[k] if count[k] == 1 else [{kk: v[i:i + 1] for kk, v in cl.items()} for cl in base[k]])
         reqs = [s.get("request") or args.request for s in songs]               # CFG null = the song's own request (as in training)
         nulls = {q: M.cache_init(1, dev, torch.tensor([SP.encode(SP.null_prompt(q))], device=dev) % vocab) for q in dict.fromkeys(reqs)} if usecfg else {}
         nullc = [nulls[q] for q in reqs] if usecfg else []
@@ -277,7 +341,9 @@ def main():
         WW = torch.cat([Wc, nullw]) if usecfg else Wc; zprev = None if i == 0 else two(z[:, i - 1])
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
             h = M.step_hidden(zprev, WW, cache); lg = M.adv(h[:R]).float()
-        a = torch.multinomial(torch.softmax(lg / args.adv_temp, -1), 1, generator=gen)[:, 0].cpu().numpy()
+        a = (torch.cat([torch.multinomial(torch.softmax(lg[r] / args.adv_temp, -1)[None], 1, generator=g)
+                        for r, g in enumerate(gens)])[:, 0].cpu().numpy() if gens is not None else
+             torch.multinomial(torch.softmax(lg / args.adv_temp, -1), 1, generator=gen)[:, 0].cpu().numpy())
         for r, s in enumerate(songs):
             lim = len(s["ids"]) - cs[r]                                     # training cursor never passes the last letter
             if s["timed"]:                                                  # do not run into a line before its time
@@ -285,7 +351,8 @@ def main():
                 if nxt: lim = min(lim, max(0, min(nxt) - (0 if marks else 1) - cs[r]))   # marks: may pass the BREAK and wait on it
             a[r] = max(0, min(int(a[r]), lim))
         A = torch.from_numpy(np.minimum(a, M.max_adv - 1)).to(dev); AA = torch.cat([A, nulla]) if usecfg else A
-        x = torch.randn(R, D, device=dev, generator=gen)
+        x = (torch.stack([torch.randn(D, device=dev, generator=g) for g in gens]) if gens is not None
+             else torch.randn(R, D, device=dev, generator=gen))
         graph = not args.no_graph and zprev is not None                       # block 0 has no previous block: eager
         if graph:
             if G is None: G = GraphedVelocity(M, cache, two(x), ts[0].expand(RR).contiguous(), WW, AA, zprev)
@@ -295,7 +362,7 @@ def main():
             else:
                 with torch.autocast("cuda", dtype=torch.bfloat16):
                     v = M.step_velocity(two(x), ts[j].expand(RR), WW, AA, cache, zprev).float()
-            x = x + (ts[j + 1] - ts[j]) * ((v[R:] + args.cfg * (v[:R] - v[R:])) if usecfg else v)
+            x = x + (ts[j + 1] - ts[j]) * ((v[R:] + guide * (v[:R] - v[R:])) if usecfg else v)
         z[:, i] = x; cs += a; adv += a
         if slog is not None:
             for l, cl in enumerate(cache):
@@ -318,6 +385,8 @@ def main():
         s["adv"] = int(adv[r]); s["letters"] = len(s["ids"]); s["end_pos"] = int(cs[r]); s["skipped"] = int(sum(jump[r]))
         s["sung"] = cursor_lines(s, traj[r, :s["NB"]], jump[r])
     write_songs(songs, [z[r, :s["NB"]].reshape(1, -1, 64) * lat_s + lat_m for r, s in enumerate(songs)], out, tag, args, step, t0)
+    if seeds: report_seeds(songs, out)
+    if len(songs) > 1: print(f"peak torch GPU memory {torch.cuda.max_memory_allocated() / 2 ** 30:.1f} GiB for {len(songs)} rows", flush=True)
 
 
 def cursor_lines(s, tr, jumps):
@@ -328,17 +397,46 @@ def cursor_lines(s, tr, jumps):
     sec = lambda b: round(float(b) * BLK / RATE, 2)
     for k, (t, text) in enumerate(s["lines"]):
         a = s["lstart"][k]
-        if a is None: out.append(dict(text=text, t=t, t_in=None, t_out=None, skipped=jumps[k])); continue
+        if a is None: out.append(dict(text=text, t=t, t_in=None, t_out=None, skipped=jumps[k], nlet=0)); continue
         j += 1; e = st[j] - 1                                                # last position of the line (its BREAK / end)
         bi, bo = np.nonzero(tr >= a)[0], np.nonzero(tr >= e)[0]
-        out.append(dict(text=text, t=t, t_in=sec(bi[0]) if len(bi) else None, t_out=sec(bo[0]) if len(bo) else None, skipped=jumps[k]))
+        out.append(dict(text=text, t=t, t_in=sec(bi[0]) if len(bi) else None, t_out=sec(bo[0]) if len(bo) else None,
+                        skipped=jumps[k], nlet=int(sum(1 for q in s["ids"][a:e + 1] if q < N_CTC + 2))))
     return out
+
+
+def report_seeds(songs, out):
+    """rank the rows of a --seeds batch by what the cursor log says: finished vs hit the cap, letters skipped by stamp jumps,
+    lines the cursor never left (open), the longest single line, and how spread the s/letter rates are (erratic pacing)"""
+    rows = []
+    for s in songs:
+        L = [x for x in s.get("sung") or [] if x.get("t_in") is not None and x.get("nlet")]
+        ln = [(x["t_out"] - x["t_in"], x) for x in L if x["t_out"] is not None]
+        intro = ln[0][0] if ln else None                                   # line 1 includes the intro (cursor rests on its 1st letter)
+        body = ln[1:]
+        rate = [d / x["nlet"] for d, x in body if x["nlet"] >= 2]
+        cv = float(np.std(rate) / max(np.mean(rate), 1e-9)) if len(rate) >= 3 else None
+        rush = sum(1 for d, x in body if x["nlet"] >= 6 and d / x["nlet"] < 0.04)   # < 40 ms / letter: not singable
+        maxl = max((d for d, _ in body), default=None)
+        prog = s["end_pos"] / max(s["letters"], 1)
+        # lower = better: unfinished costs its missing share, stamp skips, rushed / stalled lines, an intro over 30 s, erratic pace
+        bad = (3 * (1 - prog) + s["skipped"] / max(s["letters"], 1) + 0.1 * rush + 0.02 * max(0.0, (maxl or 0) - 10)
+               + 0.02 * max(0.0, (intro or 0) - 30) + 0.3 * (cv or 0))
+        rows.append(dict(seed=s.get("seed"), cfg=s.get("cfg"), fin=s.get("auto") is not None, dur=s["dur"], n=s["letters"],
+                         end=s["end_pos"], skip=s["skipped"], intro=intro, maxline=maxl, rush=rush, cv=cv, bad=bad))
+    rows.sort(key=lambda r: r["bad"])
+    f = lambda v, p: "-" if v is None else f"{v:.{p}f}"
+    print("\nseed   cfg  stop   dur   letters    jumped  intro  maxline  rushed  rate_cv  badness  (lower = better)")
+    for r in rows: print(f"{r['seed']!s:>5}  {f(r['cfg'], 2):>4}  {'auto' if r['fin'] else 'CAP':>4}  {r['dur']:>5.1f}  "
+                         f"{r['end']:>4}/{r['n']:<4}  {r['skip']:>6}  {f(r['intro'], 1):>5}  {f(r['maxline'], 1):>7}  "
+                         f"{r['rush']:>6}  {f(r['cv'], 2):>7}  {r['bad']:>7.2f}", flush=True)
+    if len(rows) > 1: print(f"best seed: {rows[0]['seed']}  (re-run alone with --seed {rows[0]['seed']} for a bit-exact pick)", flush=True)
 
 
 def write_songs(songs, zs, out, tag, args, step, t0):
     """latents (<stem>.lat.npy, MSVAE scale) + prompt + gen json first, then decode: a decoder failure keeps the generation
     (re-decode with --decode-latents)"""
-    keep = ("k", "name", "file", "dur", "auto", "timed", "letters", "adv", "end_pos", "skipped", "sung", "prompt", "wsb", "fade")
+    keep = ("k", "name", "file", "dur", "auto", "timed", "letters", "adv", "end_pos", "skipped", "sung", "prompt", "wsb", "fade", "seed", "cfg")
     for s, zz in zip(songs, zs):
         stem = f"{s['k']:03d}_{s['name']}"; s["file"] = stem + ".flac"
         np.save(out / f"{stem}.lat.npy", zz[0].float().cpu().numpy()); (out / f"{stem}.txt").write_text(s["prompt"], encoding="utf-8")
