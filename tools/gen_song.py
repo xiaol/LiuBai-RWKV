@@ -198,13 +198,15 @@ def main():
                     "so the OUTRO would otherwise be dead air), with a short fade; no such stretch -> full OUTRO + --fade. 0 = off")
     ap.add_argument("--end-hold", type=float, default=2.0)
     ap.add_argument("--no-prompt-ts", action="store_true", help="drop timestamps from the prompt text only; the cursor still follows them")
-    ap.add_argument("--cfg", type=str, default=None, help="classifier-free guidance scale. Default: no CFG, the conditional "
-                    "velocity only (no null-prompt rows). Any value, 1 included, runs cond + null rows: --cfg 1 reproduces runs made "
-                    "before this default (bf16 batch-size drift: same seed, different song than without --cfg). With --seeds a "
-                    "comma list sets one scale per row: --seeds 0,0 --cfg 1,3 holds the seed and varies the guidance")
+    ap.add_argument("--cfg", type=str, default="1.5", help="classifier-free guidance scale (default 1.5: WSB prompt 0 grid "
+                    "2026-12-08, gen/wsb_zh0_grid: no stall-then-rush rows at cfg 1.5 / 3 vs 3 of 8 without CFG). Any value, 1 "
+                    "included, runs cond + null rows; --cfg off = the conditional velocity only (no null-prompt rows, the default "
+                    "before 2026-12-08). With --seeds a comma list sets one scale per row: --seeds 0,0 --cfg 1,3 holds the seed")
     ap.add_argument("--steps", type=int, default=24)
-    ap.add_argument("--adv-temp", type=float, default=0.7, help="temperature of the cursor advance sample (default 0.7: softer "
-                    "than 1.0, fewer stall-then-rush trajectories); 1 = the raw head distribution"); ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--adv-temp", type=str, default="0.4", help="temperature of the cursor advance sample (default 0.4: WSB "
+                    "prompt 0 grid 2026-12-08, 8 seeds x 0.1..1.6 at cfg 1.5 / 3: 0.1-1.0 stay clean, 1.3+ rush lines; lower T = "
+                    "slower cursor); 1 = the raw head distribution. With --seeds a comma list "
+                    "sets one temperature per row, like --cfg: --seeds 0,0 --adv-temp 0.7,1 holds the seed and varies the pace"); ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--seeds", default="", help="generate several seeds of this song as rows of ONE batch ('0,1,2', '0-7', or a count "
                     "N = 0..N-1): the flow step is weight-bound, so this is ~free per extra seed. A ranking (finished, skipped, "
                     "longest line, rate spread) is printed at the end; the picks should be re-run alone if a bit-exact song is needed")
@@ -231,7 +233,9 @@ def main():
                     "--sane-calib-sec seconds (the training range), so SANE only compresses growth beyond what the model saw in training")
     ap.add_argument("--sane-calib-sec", type=float, default=300.0); ap.add_argument("--sane-margin", type=float, default=1.0)
     ap.add_argument("--decode-latents", action="store_true", help="only decode the <out>/*.lat.npy of an earlier run to .flac")
-    args = ap.parse_args(); dev = "cuda"; out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
+    args = ap.parse_args(); dev = "cuda"
+    if str(args.cfg).strip().lower() in ("off", "none", ""): args.cfg = None
+    out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
     torch.set_grad_enabled(False)
     if args.decode_latents:                                                 # fade the songs an --auto-dur run stopped
         stems = sorted(p.name[:-len(".lat.npy")] for p in out.glob("*.lat.npy"))
@@ -261,15 +265,21 @@ def main():
         songs = [dict(meta=meta, lines=lines, plines=plines, marks=lmarks, t1=[None] * len(lines), dur=dur, name=re.sub(r"\W+", "_", args.title or "song").strip("_")[:40] or "song")]
     seeds = parse_seeds(args.seeds)
     cfgs = [float(x) for x in str(args.cfg).replace(" ", "").split(",")] if args.cfg is not None else []
+    temps = [float(x) for x in str(args.adv_temp).replace(" ", "").split(",")]
+    if len(temps) > 1 and not seeds: ap.error("--adv-temp: a list needs --seeds (one temperature per row)")
     if seeds:
         if len(songs) != 1:
             ap.error(f"--seeds needs exactly one song, got {len(songs)} (give one --wsb index / one --test entry)")
         if len(cfgs) > 1 and len(cfgs) != len(seeds):
             ap.error(f"--cfg has {len(cfgs)} scales for {len(seeds)} seeds")
+        if len(temps) > 1 and len(temps) != len(seeds):
+            ap.error(f"--adv-temp has {len(temps)} temperatures for {len(seeds)} seeds")
         tagc = (lambda i: f"_g{cfgs[i]:g}".replace(".", "p")) if len(cfgs) > 1 else (lambda i: "")
-        songs = [dict(songs[0], seed=sd, name=f"{songs[0]['name']}_s{sd}{tagc(i)}",
-                      **({"cfg": cfgs[i]} if len(cfgs) > 1 else {})) for i, sd in enumerate(seeds)]
-        print(f"batch seeds: {seeds}" + (f" cfg {cfgs}" if cfgs else ""), flush=True)
+        tagt = (lambda i: f"_t{temps[i]:g}".replace(".", "p")) if len(temps) > 1 else (lambda i: "")
+        songs = [dict(songs[0], seed=sd, name=f"{songs[0]['name']}_s{sd}{tagc(i)}{tagt(i)}",
+                      **({"cfg": cfgs[i]} if len(cfgs) > 1 else {}), temp=temps[i] if len(temps) > 1 else temps[0])
+                 for i, sd in enumerate(seeds)]
+        print(f"batch seeds: {seeds}" + (f" cfg {cfgs}" if cfgs else "") + (f" adv-temp {temps}" if len(temps) > 1 else ""), flush=True)
     for k, s in enumerate(songs): s["k"] = k
     songs = songs[args.part::args.parts]; tag = f".part{args.part}" if args.parts > 1 else ""
     for s in songs:
@@ -341,9 +351,9 @@ def main():
         WW = torch.cat([Wc, nullw]) if usecfg else Wc; zprev = None if i == 0 else two(z[:, i - 1])
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
             h = M.step_hidden(zprev, WW, cache); lg = M.adv(h[:R]).float()
-        a = (torch.cat([torch.multinomial(torch.softmax(lg[r] / args.adv_temp, -1)[None], 1, generator=g)
+        a = (torch.cat([torch.multinomial(torch.softmax(lg[r] / songs[r].get("temp", temps[0]), -1)[None], 1, generator=g)
                         for r, g in enumerate(gens)])[:, 0].cpu().numpy() if gens is not None else
-             torch.multinomial(torch.softmax(lg / args.adv_temp, -1), 1, generator=gen)[:, 0].cpu().numpy())
+             torch.multinomial(torch.softmax(lg / temps[0], -1), 1, generator=gen)[:, 0].cpu().numpy())
         for r, s in enumerate(songs):
             lim = len(s["ids"]) - cs[r]                                     # training cursor never passes the last letter
             if s["timed"]:                                                  # do not run into a line before its time
@@ -422,12 +432,12 @@ def report_seeds(songs, out):
         # lower = better: unfinished costs its missing share, stamp skips, rushed / stalled lines, an intro over 30 s, erratic pace
         bad = (3 * (1 - prog) + s["skipped"] / max(s["letters"], 1) + 0.1 * rush + 0.02 * max(0.0, (maxl or 0) - 10)
                + 0.02 * max(0.0, (intro or 0) - 30) + 0.3 * (cv or 0))
-        rows.append(dict(seed=s.get("seed"), cfg=s.get("cfg"), fin=s.get("auto") is not None, dur=s["dur"], n=s["letters"],
+        rows.append(dict(seed=s.get("seed"), cfg=s.get("cfg"), temp=s.get("temp"), fin=s.get("auto") is not None, dur=s["dur"], n=s["letters"],
                          end=s["end_pos"], skip=s["skipped"], intro=intro, maxline=maxl, rush=rush, cv=cv, bad=bad))
     rows.sort(key=lambda r: r["bad"])
     f = lambda v, p: "-" if v is None else f"{v:.{p}f}"
-    print("\nseed   cfg  stop   dur   letters    jumped  intro  maxline  rushed  rate_cv  badness  (lower = better)")
-    for r in rows: print(f"{r['seed']!s:>5}  {f(r['cfg'], 2):>4}  {'auto' if r['fin'] else 'CAP':>4}  {r['dur']:>5.1f}  "
+    print("\nseed   cfg  temp  stop   dur   letters    jumped  intro  maxline  rushed  rate_cv  badness  (lower = better)")
+    for r in rows: print(f"{r['seed']!s:>5}  {f(r['cfg'], 2):>4}  {f(r['temp'], 2):>4}  {'auto' if r['fin'] else 'CAP':>4}  {r['dur']:>5.1f}  "
                          f"{r['end']:>4}/{r['n']:<4}  {r['skip']:>6}  {f(r['intro'], 1):>5}  {f(r['maxline'], 1):>7}  "
                          f"{r['rush']:>6}  {f(r['cv'], 2):>7}  {r['bad']:>7.2f}", flush=True)
     if len(rows) > 1: print(f"best seed: {rows[0]['seed']}  (re-run alone with --seed {rows[0]['seed']} for a bit-exact pick)", flush=True)
@@ -436,7 +446,7 @@ def report_seeds(songs, out):
 def write_songs(songs, zs, out, tag, args, step, t0):
     """latents (<stem>.lat.npy, MSVAE scale) + prompt + gen json first, then decode: a decoder failure keeps the generation
     (re-decode with --decode-latents)"""
-    keep = ("k", "name", "file", "dur", "auto", "timed", "letters", "adv", "end_pos", "skipped", "sung", "prompt", "wsb", "fade", "seed", "cfg")
+    keep = ("k", "name", "file", "dur", "auto", "timed", "letters", "adv", "end_pos", "skipped", "sung", "prompt", "wsb", "fade", "seed", "cfg", "temp")
     for s, zz in zip(songs, zs):
         stem = f"{s['k']:03d}_{s['name']}"; s["file"] = stem + ".flac"
         np.save(out / f"{stem}.lat.npy", zz[0].float().cpu().numpy()); (out / f"{stem}.txt").write_text(s["prompt"], encoding="utf-8")

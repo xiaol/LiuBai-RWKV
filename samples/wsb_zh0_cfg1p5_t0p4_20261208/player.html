@@ -1,0 +1,387 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>WSB prompt 0 at cfg 1.5, adv-temp 0.4</title><link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@500;600&display=swap">
+<style>
+:root{--bg:#f3f4f1;--card:#fbfbf9;--ink:#1d2321;--mute:#5d6863;--line:#d5dad5;--acc:#1f6f5c;--acc-soft:#d6ebe4;--warn:#9a5b12;
+--f-head:"Space Grotesk",system-ui,sans-serif;--f-body:"Inter","Noto Sans SC","PingFang SC",system-ui,sans-serif;
+--f-mono:"JetBrains Mono",ui-monospace,monospace;color-scheme:light}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#121614;--card:#1a1f1d;--ink:#e4e9e6;--mute:#93a09a;
+--line:#2c3431;--acc:#5fc4a6;--acc-soft:#1f3a32;--warn:#e0a35a;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#121614;--card:#1a1f1d;--ink:#e4e9e6;--mute:#93a09a;--line:#2c3431;--acc:#5fc4a6;--acc-soft:#1f3a32;
+--warn:#e0a35a;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 var(--f-body)}
+main{max-width:1040px;margin:0 auto;padding-block:2.2rem 4rem;padding-left:max(16px,env(safe-area-inset-left,0px));
+padding-right:max(16px,env(safe-area-inset-right,0px));display:flex;flex-direction:column;gap:1.6rem}
+h1{font:600 1.9rem/1.15 var(--f-head);margin:0;text-wrap:balance;letter-spacing:-.01em}
+h2{font:600 1.15rem/1.3 var(--f-head);margin:0}
+p{margin:0;max-width:68ch;color:var(--mute)} p b{color:var(--ink)}
+.eyebrow{font:500 .72rem/1 var(--f-mono);letter-spacing:.08em;text-transform:uppercase;color:var(--acc)}
+.head{display:flex;flex-direction:column;gap:.7rem}
+.tw{overflow-x:auto} table{border-collapse:collapse;font:13px/1.4 var(--f-mono);font-variant-numeric:tabular-nums}
+th,td{padding:.32rem .7rem;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+th{color:var(--mute);font-weight:500} tr.pick td{background:var(--acc-soft);color:var(--ink);font-weight:600}
+td:first-child,th:first-child{text-align:left}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,460px),1fr));gap:1rem}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:1rem;display:flex;flex-direction:column;gap:.7rem;min-width:0}
+.card.playing{border-color:var(--acc)}
+.top{display:flex;justify-content:space-between;align-items:baseline;gap:.6rem;flex-wrap:wrap}
+.seed{font:600 1.05rem var(--f-head)} .len{font:12px var(--f-mono);color:var(--mute)}
+.chips{display:flex;flex-wrap:wrap;gap:.35rem}
+.chip{font:12px/1 var(--f-mono);padding:.3rem .5rem;border-radius:99px;border:1px solid var(--line);color:var(--mute);font-variant-numeric:tabular-nums}
+.chip.warn{border-color:var(--warn);color:var(--warn)}
+audio{width:100%;height:36px}
+.lyr{max-height:12.5rem;overflow-y:auto;border-top:1px solid var(--line);padding-top:.5rem;display:flex;flex-direction:column;gap:1px;scroll-behavior:smooth}
+.ln{display:grid;grid-template-columns:3.4rem 1fr 3rem;gap:.5rem;padding:.14rem .4rem;border-radius:5px;font-size:13.5px;cursor:pointer;min-width:0}
+.ln span:first-child,.ln span:last-child{font:11.5px/1.9 var(--f-mono);color:var(--mute);font-variant-numeric:tabular-nums}
+.ln span:last-child{text-align:right} .ln.long span:last-child{color:var(--warn)}
+.ln.on{background:var(--acc-soft)} .ln.on span:nth-child(2){color:var(--ink);font-weight:600}
+.ln:focus-visible{outline:2px solid var(--acc)}
+footer{font:12px var(--f-mono);color:var(--mute)}
+@media (prefers-reduced-motion:reduce){.lyr{scroll-behavior:auto}}
+</style></head><body><main>
+<section class="head"><span class="eyebrow">LiuBai-RWKV · WildSongBench prompt 0 · cfg 1.5 · adv-temp 0.4</span>
+<h1>WSB prompt 0 at cfg 1.5, adv-temp 0.4</h1>
+<p>Style request <b>搞怪,Male Vocals,Mandarin</b>, 1306 lyric letters in 36 lines, no timestamps: the model sets its own pace.
+Checkpoint M_ema_s310000.pt (step 310000), 24 flow steps, MSVAE decode, one batch of 8 seeds, not cherry-picked.
+The song stops 40 s after the cursor reaches the last letter, or earlier where the model fades out by itself.</p>
+<p>The highlighted line is where the <b>cursor</b> was (the lyric position the model conditions on), not an ASR transcript; the right-hand
+number is how long the cursor stayed on the line. Click a line to jump there. Line 1 includes the intro.</p>
+<p>These are the new gen_song.py defaults (2026-12-08). Cursor-only scores: whether the sung words match the lyrics is not measured here.</p></section>
+<section class='head'><h2>Why these settings</h2><p>Same prompt, 8 seeds per cell, one batch per CFG setting. Badness is the cursor score from <code>gen_song.py --seeds</code> (lower is better): unfinished lyrics, rushed lines (under 40 ms per letter), long stalls, erratic pace. A row counts as bad above 0.5.</p><div class='tw'><table><tr><th>run</th><th>adv-temp</th><th>mean badness</th><th>bad rows</th><th>rushed lines</th><th>mean longest line</th><th>lyrics end</th></tr>
+<tr><td>no CFG</td><td>0.7</td><td>0.42</td><td>3/8</td><td>3</td><td>19.8 s</td><td>210 s</td></tr>
+<tr><td>no CFG</td><td>1</td><td>0.46</td><td>3/8</td><td>7</td><td>18.2 s</td><td>180 s</td></tr>
+<tr><td>cfg 1.5</td><td>0.1</td><td>0.09</td><td>0/8</td><td>0</td><td>7.5 s</td><td>168 s</td></tr>
+<tr class='pick'><td>cfg 1.5</td><td>0.4</td><td>0.16</td><td>0/8</td><td>0</td><td>10.2 s</td><td>173 s</td></tr>
+<tr><td>cfg 1.5</td><td>0.7</td><td>0.13</td><td>0/8</td><td>0</td><td>9.0 s</td><td>166 s</td></tr>
+<tr><td>cfg 1.5</td><td>1</td><td>0.25</td><td>1/8</td><td>1</td><td>12.9 s</td><td>166 s</td></tr>
+<tr><td>cfg 1.5</td><td>1.3</td><td>0.63</td><td>4/8</td><td>33</td><td>10.2 s</td><td>139 s</td></tr>
+<tr><td>cfg 1.5</td><td>1.6</td><td>1.68</td><td>8/8</td><td>121</td><td>5.0 s</td><td>74 s</td></tr>
+<tr><td>cfg 3</td><td>0.1</td><td>0.10</td><td>0/8</td><td>0</td><td>7.1 s</td><td>147 s</td></tr>
+<tr><td>cfg 3</td><td>0.4</td><td>0.14</td><td>0/8</td><td>0</td><td>9.2 s</td><td>151 s</td></tr>
+<tr><td>cfg 3</td><td>0.7</td><td>0.22</td><td>1/8</td><td>0</td><td>10.3 s</td><td>145 s</td></tr>
+<tr><td>cfg 3</td><td>1</td><td>0.12</td><td>0/8</td><td>1</td><td>6.7 s</td><td>140 s</td></tr>
+<tr><td>cfg 3</td><td>1.3</td><td>0.35</td><td>2/8</td><td>15</td><td>8.9 s</td><td>131 s</td></tr>
+<tr><td>cfg 3</td><td>1.6</td><td>1.25</td><td>6/8</td><td>86</td><td>6.2 s</td><td>91 s</td></tr>
+</table></div></section>
+<section class='cards'>
+<article class='card'><div class='top'><span class='seed'>seed 0</span><span class='len'>2:55.3 · lyrics end 160.6 s</span></div><audio controls preload='none' src='seed0.mp3'></audio><div class='chips'><span class='chip'>intro 25.3 s</span><span class='chip'>longest line 8.3 s</span><span class='chip'>rushed 0</span><span class='chip'>pace cv 0.41</span><span class='chip'>badness 0.12</span></div><div class='lyr'>
+<div class='ln' tabindex='0' data-tin='0.00' data-tout='25.28'><span>0:00.0</span><span>玫瑰开得 娇艳又芬芳</span><span>25.3s</span></div>
+<div class='ln' tabindex='0' data-tin='25.60' data-tout='30.72'><span>0:25.6</span><span>引得蝴蝶 绕着它飞翔</span><span>5.1s</span></div>
+<div class='ln' tabindex='0' data-tin='31.04' data-tout='33.60'><span>0:31.0</span><span>可灶台上 锅碗在张望</span><span>2.6s</span></div>
+<div class='ln' tabindex='0' data-tin='33.92' data-tout='36.80'><span>0:33.9</span><span>它填不饱 空空的肚肠</span><span>2.9s</span></div>
+<div class='ln' tabindex='0' data-tin='37.12' data-tout='40.32'><span>0:37.1</span><span>白菜长得 朴素又寻常</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='40.96' data-tout='44.16'><span>0:41.0</span><span>沾着泥土 安静立田埂上</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='44.48' data-tout='47.04'><span>0:44.5</span><span>清水一煮 飘起白热浪</span><span>2.6s</span></div>
+<div class='ln' tabindex='0' data-tin='47.68' data-tout='50.56'><span>0:47.7</span><span>暖了胃 也暖了心房</span><span>2.9s</span></div>
+<div class='ln' tabindex='0' data-tin='50.88' data-tout='53.76'><span>0:50.9</span><span>玫瑰能插 在漂亮瓶上</span><span>2.9s</span></div>
+<div class='ln' tabindex='0' data-tin='54.40' data-tout='56.96'><span>0:54.4</span><span>装点窗台 添几分风光</span><span>2.6s</span></div>
+<div class='ln' tabindex='0' data-tin='57.28' data-tout='65.60'><span>0:57.3</span><span>但若遇上 辘辘的饥肠</span><span>8.3s</span></div>
+<div class='ln' tabindex='0' data-tin='65.92' data-tout='71.04'><span>1:05.9</span><span>再香的花 也比不上热汤</span><span>5.1s</span></div>
+<div class='ln' tabindex='0' data-tin='71.36' data-tout='76.16'><span>1:11.4</span><span>白菜没那 夺目的衣裳</span><span>4.8s</span></div>
+<div class='ln' tabindex='0' data-tin='76.48' data-tout='80.64'><span>1:16.5</span><span>却能在寒冬 送来热烫</span><span>4.2s</span></div>
+<div class='ln' tabindex='0' data-tin='80.64' data-tout='84.80'><span>1:20.6</span><span>一口下去 浑身都舒畅</span><span>4.2s</span></div>
+<div class='ln' tabindex='0' data-tin='84.80' data-tout='87.68'><span>1:24.8</span><span>日子的滋味 它最懂体谅</span><span>2.9s</span></div>
+<div class='ln' tabindex='0' data-tin='88.00' data-tout='91.52'><span>1:28.0</span><span>玫瑰虽比 白菜香</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='91.52' data-tout='96.32'><span>1:31.5</span><span>却煮不出 暖心的汤</span><span>4.8s</span></div>
+<div class='ln' tabindex='0' data-tin='96.64' data-tout='104.32'><span>1:36.6</span><span>生活里 有诗意飞扬</span><span>7.7s</span></div>
+<div class='ln' tabindex='0' data-tin='104.32' data-tout='107.20'><span>1:44.3</span><span>也得有 烟火日常</span><span>2.9s</span></div>
+<div class='ln' tabindex='0' data-tin='107.20' data-tout='111.04'><span>1:47.2</span><span>玫瑰再香 白菜平常</span><span>3.8s</span></div>
+<div class='ln' tabindex='0' data-tin='111.36' data-tout='114.56'><span>1:51.4</span><span>各有各的 用场和光</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='114.56' data-tout='116.48'><span>1:54.6</span><span>日子要 浪漫也得实在</span><span>1.9s</span></div>
+<div class='ln' tabindex='0' data-tin='116.80' data-tout='120.32'><span>1:56.8</span><span>两样都有 才叫圆满模样</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='120.64' data-tout='123.84'><span>2:00.6</span><span>有人偏爱 玫瑰的鲜亮</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='124.16' data-tout='126.40'><span>2:04.2</span><span>有人珍惜 白菜的温良</span><span>2.2s</span></div>
+<div class='ln' tabindex='0' data-tin='126.72' data-tout='129.28'><span>2:06.7</span><span>不是谁比 谁更高尚</span><span>2.6s</span></div>
+<div class='ln' tabindex='0' data-tin='129.60' data-tout='132.80'><span>2:09.6</span><span>不过是 需求不一样</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='133.12' data-tout='136.32'><span>2:13.1</span><span>花开一季 自有它芬芳</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='136.64' data-tout='138.88'><span>2:16.6</span><span>菜入一锅 暖了岁月长</span><span>2.2s</span></div>
+<div class='ln' tabindex='0' data-tin='139.20' data-tout='141.76'><span>2:19.2</span><span>玫瑰白菜 各在各的场</span><span>2.6s</span></div>
+<div class='ln' tabindex='0' data-tin='141.76' data-tout='144.96'><span>2:21.8</span><span>拼凑出 生活的百样</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='144.96' data-tout='149.12'><span>2:25.0</span><span>别问玫瑰 还是白菜强</span><span>4.2s</span></div>
+<div class='ln' tabindex='0' data-tin='149.44' data-tout='152.96'><span>2:29.4</span><span>各有各的 温柔与担当</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='153.28' data-tout='156.80'><span>2:33.3</span><span>日子要闻 花香也喝热汤</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='156.80' data-tout='160.64'><span>2:36.8</span><span>这样的人生 才够味够长</span><span>3.8s</span></div>
+</div></article>
+<article class='card'><div class='top'><span class='seed'>seed 1</span><span class='len'>3:21.7 · lyrics end 200.0 s</span></div><audio controls preload='none' src='seed1.mp3'></audio><div class='chips'><span class='chip'>intro 24.6 s</span><span class='chip'>longest line 13.8 s</span><span class='chip'>rushed 0</span><span class='chip'>pace cv 0.47</span><span class='chip'>badness 0.22</span></div><div class='lyr'>
+<div class='ln' tabindex='0' data-tin='0.00' data-tout='24.64'><span>0:00.0</span><span>玫瑰开得 娇艳又芬芳</span><span>24.6s</span></div>
+<div class='ln' tabindex='0' data-tin='24.64' data-tout='29.12'><span>0:24.6</span><span>引得蝴蝶 绕着它飞翔</span><span>4.5s</span></div>
+<div class='ln' tabindex='0' data-tin='29.44' data-tout='35.52'><span>0:29.4</span><span>可灶台上 锅碗在张望</span><span>6.1s</span></div>
+<div class='ln' tabindex='0' data-tin='35.84' data-tout='41.92'><span>0:35.8</span><span>它填不饱 空空的肚肠</span><span>6.1s</span></div>
+<div class='ln' tabindex='0' data-tin='41.92' data-tout='48.00'><span>0:41.9</span><span>白菜长得 朴素又寻常</span><span>6.1s</span></div>
+<div class='ln' tabindex='0' data-tin='48.00' data-tout='53.44'><span>0:48.0</span><span>沾着泥土 安静立田埂上</span><span>5.4s</span></div>
+<div class='ln' tabindex='0' data-tin='53.44' data-tout='58.24'><span>0:53.4</span><span>清水一煮 飘起白热浪</span><span>4.8s</span></div>
+<div class='ln' tabindex='0' data-tin='58.56' data-tout='62.72'><span>0:58.6</span><span>暖了胃 也暖了心房</span><span>4.2s</span></div>
+<div class='ln' tabindex='0' data-tin='63.04' data-tout='67.52'><span>1:03.0</span><span>玫瑰能插 在漂亮瓶上</span><span>4.5s</span></div>
+<div class='ln' tabindex='0' data-tin='67.84' data-tout='71.04'><span>1:07.8</span><span>装点窗台 添几分风光</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='71.36' data-tout='74.56'><span>1:11.4</span><span>但若遇上 辘辘的饥肠</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='74.56' data-tout='78.72'><span>1:14.6</span><span>再香的花 也比不上热汤</span><span>4.2s</span></div>
+<div class='ln' tabindex='0' data-tin='79.04' data-tout='81.92'><span>1:19.0</span><span>白菜没那 夺目的衣裳</span><span>2.9s</span></div>
+<div class='ln' tabindex='0' data-tin='82.24' data-tout='85.12'><span>1:22.2</span><span>却能在寒冬 送来热烫</span><span>2.9s</span></div>
+<div class='ln' tabindex='0' data-tin='85.44' data-tout='88.32'><span>1:25.4</span><span>一口下去 浑身都舒畅</span><span>2.9s</span></div>
+<div class='ln' tabindex='0' data-tin='88.32' data-tout='91.84'><span>1:28.3</span><span>日子的滋味 它最懂体谅</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='92.16' data-tout='94.40'><span>1:32.2</span><span>玫瑰虽比 白菜香</span><span>2.2s</span></div>
+<div class='ln' tabindex='0' data-tin='94.72' data-tout='97.28'><span>1:34.7</span><span>却煮不出 暖心的汤</span><span>2.6s</span></div>
+<div class='ln' tabindex='0' data-tin='97.28' data-tout='100.80'><span>1:37.3</span><span>生活里 有诗意飞扬</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='101.12' data-tout='103.68'><span>1:41.1</span><span>也得有 烟火日常</span><span>2.6s</span></div>
+<div class='ln' tabindex='0' data-tin='104.00' data-tout='106.88'><span>1:44.0</span><span>玫瑰再香 白菜平常</span><span>2.9s</span></div>
+<div class='ln' tabindex='0' data-tin='106.88' data-tout='110.72'><span>1:46.9</span><span>各有各的 用场和光</span><span>3.8s</span></div>
+<div class='ln' tabindex='0' data-tin='110.72' data-tout='113.60'><span>1:50.7</span><span>日子要 浪漫也得实在</span><span>2.9s</span></div>
+<div class='ln' tabindex='0' data-tin='113.92' data-tout='127.68'><span>1:53.9</span><span>两样都有 才叫圆满模样</span><span>13.8s</span></div>
+<div class='ln' tabindex='0' data-tin='128.32' data-tout='140.80'><span>2:08.3</span><span>有人偏爱 玫瑰的鲜亮</span><span>12.5s</span></div>
+<div class='ln' tabindex='0' data-tin='141.12' data-tout='144.64'><span>2:21.1</span><span>有人珍惜 白菜的温良</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='144.96' data-tout='148.16'><span>2:25.0</span><span>不是谁比 谁更高尚</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='148.16' data-tout='151.36'><span>2:28.2</span><span>不过是 需求不一样</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='151.68' data-tout='156.48'><span>2:31.7</span><span>花开一季 自有它芬芳</span><span>4.8s</span></div>
+<div class='ln' tabindex='0' data-tin='156.80' data-tout='163.52'><span>2:36.8</span><span>菜入一锅 暖了岁月长</span><span>6.7s</span></div>
+<div class='ln' tabindex='0' data-tin='163.52' data-tout='170.56'><span>2:43.5</span><span>玫瑰白菜 各在各的场</span><span>7.0s</span></div>
+<div class='ln' tabindex='0' data-tin='170.88' data-tout='179.52'><span>2:50.9</span><span>拼凑出 生活的百样</span><span>8.6s</span></div>
+<div class='ln' tabindex='0' data-tin='179.84' data-tout='186.24'><span>2:59.8</span><span>别问玫瑰 还是白菜强</span><span>6.4s</span></div>
+<div class='ln' tabindex='0' data-tin='186.24' data-tout='191.68'><span>3:06.2</span><span>各有各的 温柔与担当</span><span>5.4s</span></div>
+<div class='ln' tabindex='0' data-tin='192.00' data-tout='195.52'><span>3:12.0</span><span>日子要闻 花香也喝热汤</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='195.84' data-tout='200.00'><span>3:15.8</span><span>这样的人生 才够味够长</span><span>4.2s</span></div>
+</div></article>
+<article class='card'><div class='top'><span class='seed'>seed 2</span><span class='len'>2:51.4 · lyrics end 163.5 s</span></div><audio controls preload='none' src='seed2.mp3'></audio><div class='chips'><span class='chip'>intro 19.2 s</span><span class='chip warn'>longest line 18.6 s</span><span class='chip'>rushed 0</span><span class='chip'>pace cv 0.74</span><span class='chip'>badness 0.39</span></div><div class='lyr'>
+<div class='ln' tabindex='0' data-tin='0.00' data-tout='19.20'><span>0:00.0</span><span>玫瑰开得 娇艳又芬芳</span><span>19.2s</span></div>
+<div class='ln' tabindex='0' data-tin='19.52' data-tout='22.72'><span>0:19.5</span><span>引得蝴蝶 绕着它飞翔</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='22.72' data-tout='26.56'><span>0:22.7</span><span>可灶台上 锅碗在张望</span><span>3.8s</span></div>
+<div class='ln' tabindex='0' data-tin='26.88' data-tout='29.76'><span>0:26.9</span><span>它填不饱 空空的肚肠</span><span>2.9s</span></div>
+<div class='ln' tabindex='0' data-tin='29.76' data-tout='33.60'><span>0:29.8</span><span>白菜长得 朴素又寻常</span><span>3.8s</span></div>
+<div class='ln' tabindex='0' data-tin='33.60' data-tout='38.08'><span>0:33.6</span><span>沾着泥土 安静立田埂上</span><span>4.5s</span></div>
+<div class='ln' tabindex='0' data-tin='38.40' data-tout='40.96'><span>0:38.4</span><span>清水一煮 飘起白热浪</span><span>2.6s</span></div>
+<div class='ln' tabindex='0' data-tin='41.28' data-tout='43.20'><span>0:41.3</span><span>暖了胃 也暖了心房</span><span>1.9s</span></div>
+<div class='ln' tabindex='0' data-tin='43.52' data-tout='46.72'><span>0:43.5</span><span>玫瑰能插 在漂亮瓶上</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='46.72' data-tout='50.24'><span>0:46.7</span><span>装点窗台 添几分风光</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='50.24' data-tout='53.76'><span>0:50.2</span><span>但若遇上 辘辘的饥肠</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='54.08' data-tout='57.28'><span>0:54.1</span><span>再香的花 也比不上热汤</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='57.60' data-tout='60.48'><span>0:57.6</span><span>白菜没那 夺目的衣裳</span><span>2.9s</span></div>
+<div class='ln' tabindex='0' data-tin='60.48' data-tout='64.00'><span>1:00.5</span><span>却能在寒冬 送来热烫</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='64.00' data-tout='67.52'><span>1:04.0</span><span>一口下去 浑身都舒畅</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='67.84' data-tout='71.36'><span>1:07.8</span><span>日子的滋味 它最懂体谅</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='71.36' data-tout='75.20'><span>1:11.4</span><span>玫瑰虽比 白菜香</span><span>3.8s</span></div>
+<div class='ln' tabindex='0' data-tin='75.20' data-tout='81.60'><span>1:15.2</span><span>却煮不出 暖心的汤</span><span>6.4s</span></div>
+<div class='ln' tabindex='0' data-tin='81.92' data-tout='84.16'><span>1:21.9</span><span>生活里 有诗意飞扬</span><span>2.2s</span></div>
+<div class='ln' tabindex='0' data-tin='84.48' data-tout='86.72'><span>1:24.5</span><span>也得有 烟火日常</span><span>2.2s</span></div>
+<div class='ln' tabindex='0' data-tin='86.72' data-tout='90.88'><span>1:26.7</span><span>玫瑰再香 白菜平常</span><span>4.2s</span></div>
+<div class='ln long' tabindex='0' data-tin='90.88' data-tout='109.44'><span>1:30.9</span><span>各有各的 用场和光</span><span>18.6s</span></div>
+<div class='ln' tabindex='0' data-tin='109.76' data-tout='113.28'><span>1:49.8</span><span>日子要 浪漫也得实在</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='113.60' data-tout='117.12'><span>1:53.6</span><span>两样都有 才叫圆满模样</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='117.44' data-tout='122.24'><span>1:57.4</span><span>有人偏爱 玫瑰的鲜亮</span><span>4.8s</span></div>
+<div class='ln' tabindex='0' data-tin='122.24' data-tout='125.76'><span>2:02.2</span><span>有人珍惜 白菜的温良</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='125.76' data-tout='128.00'><span>2:05.8</span><span>不是谁比 谁更高尚</span><span>2.2s</span></div>
+<div class='ln' tabindex='0' data-tin='128.32' data-tout='131.20'><span>2:08.3</span><span>不过是 需求不一样</span><span>2.9s</span></div>
+<div class='ln' tabindex='0' data-tin='131.20' data-tout='134.08'><span>2:11.2</span><span>花开一季 自有它芬芳</span><span>2.9s</span></div>
+<div class='ln' tabindex='0' data-tin='134.40' data-tout='136.96'><span>2:14.4</span><span>菜入一锅 暖了岁月长</span><span>2.6s</span></div>
+<div class='ln' tabindex='0' data-tin='137.28' data-tout='140.48'><span>2:17.3</span><span>玫瑰白菜 各在各的场</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='140.48' data-tout='145.28'><span>2:20.5</span><span>拼凑出 生活的百样</span><span>4.8s</span></div>
+<div class='ln' tabindex='0' data-tin='145.28' data-tout='150.40'><span>2:25.3</span><span>别问玫瑰 还是白菜强</span><span>5.1s</span></div>
+<div class='ln' tabindex='0' data-tin='150.72' data-tout='154.24'><span>2:30.7</span><span>各有各的 温柔与担当</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='154.24' data-tout='158.08'><span>2:34.2</span><span>日子要闻 花香也喝热汤</span><span>3.8s</span></div>
+<div class='ln' tabindex='0' data-tin='158.40' data-tout='163.52'><span>2:38.4</span><span>这样的人生 才够味够长</span><span>5.1s</span></div>
+</div></article>
+<article class='card'><div class='top'><span class='seed'>seed 3</span><span class='len'>2:56.2 · lyrics end 161.0 s</span></div><audio controls preload='none' src='seed3.mp3'></audio><div class='chips'><span class='chip'>intro 17.0 s</span><span class='chip'>longest line 5.8 s</span><span class='chip'>rushed 0</span><span class='chip'>pace cv 0.25</span><span class='chip'>badness 0.07</span></div><div class='lyr'>
+<div class='ln' tabindex='0' data-tin='0.00' data-tout='16.96'><span>0:00.0</span><span>玫瑰开得 娇艳又芬芳</span><span>17.0s</span></div>
+<div class='ln' tabindex='0' data-tin='17.28' data-tout='20.80'><span>0:17.3</span><span>引得蝴蝶 绕着它飞翔</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='21.12' data-tout='24.64'><span>0:21.1</span><span>可灶台上 锅碗在张望</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='24.96' data-tout='28.48'><span>0:25.0</span><span>它填不饱 空空的肚肠</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='28.80' data-tout='32.32'><span>0:28.8</span><span>白菜长得 朴素又寻常</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='32.32' data-tout='35.52'><span>0:32.3</span><span>沾着泥土 安静立田埂上</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='35.84' data-tout='39.04'><span>0:35.8</span><span>清水一煮 飘起白热浪</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='39.04' data-tout='41.60'><span>0:39.0</span><span>暖了胃 也暖了心房</span><span>2.6s</span></div>
+<div class='ln' tabindex='0' data-tin='41.92' data-tout='46.08'><span>0:41.9</span><span>玫瑰能插 在漂亮瓶上</span><span>4.2s</span></div>
+<div class='ln' tabindex='0' data-tin='46.08' data-tout='50.56'><span>0:46.1</span><span>装点窗台 添几分风光</span><span>4.5s</span></div>
+<div class='ln' tabindex='0' data-tin='50.56' data-tout='54.40'><span>0:50.6</span><span>但若遇上 辘辘的饥肠</span><span>3.8s</span></div>
+<div class='ln' tabindex='0' data-tin='54.40' data-tout='60.16'><span>0:54.4</span><span>再香的花 也比不上热汤</span><span>5.8s</span></div>
+<div class='ln' tabindex='0' data-tin='60.16' data-tout='64.32'><span>1:00.2</span><span>白菜没那 夺目的衣裳</span><span>4.2s</span></div>
+<div class='ln' tabindex='0' data-tin='64.32' data-tout='69.12'><span>1:04.3</span><span>却能在寒冬 送来热烫</span><span>4.8s</span></div>
+<div class='ln' tabindex='0' data-tin='69.12' data-tout='72.96'><span>1:09.1</span><span>一口下去 浑身都舒畅</span><span>3.8s</span></div>
+<div class='ln' tabindex='0' data-tin='72.96' data-tout='76.80'><span>1:13.0</span><span>日子的滋味 它最懂体谅</span><span>3.8s</span></div>
+<div class='ln' tabindex='0' data-tin='76.80' data-tout='82.56'><span>1:16.8</span><span>玫瑰虽比 白菜香</span><span>5.8s</span></div>
+<div class='ln' tabindex='0' data-tin='82.56' data-tout='87.68'><span>1:22.6</span><span>却煮不出 暖心的汤</span><span>5.1s</span></div>
+<div class='ln' tabindex='0' data-tin='87.68' data-tout='91.52'><span>1:27.7</span><span>生活里 有诗意飞扬</span><span>3.8s</span></div>
+<div class='ln' tabindex='0' data-tin='91.52' data-tout='94.08'><span>1:31.5</span><span>也得有 烟火日常</span><span>2.6s</span></div>
+<div class='ln' tabindex='0' data-tin='94.40' data-tout='97.28'><span>1:34.4</span><span>玫瑰再香 白菜平常</span><span>2.9s</span></div>
+<div class='ln' tabindex='0' data-tin='97.60' data-tout='101.76'><span>1:37.6</span><span>各有各的 用场和光</span><span>4.2s</span></div>
+<div class='ln' tabindex='0' data-tin='101.76' data-tout='105.92'><span>1:41.8</span><span>日子要 浪漫也得实在</span><span>4.2s</span></div>
+<div class='ln' tabindex='0' data-tin='106.24' data-tout='109.44'><span>1:46.2</span><span>两样都有 才叫圆满模样</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='109.76' data-tout='113.28'><span>1:49.8</span><span>有人偏爱 玫瑰的鲜亮</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='113.60' data-tout='117.76'><span>1:53.6</span><span>有人珍惜 白菜的温良</span><span>4.2s</span></div>
+<div class='ln' tabindex='0' data-tin='117.76' data-tout='122.88'><span>1:57.8</span><span>不是谁比 谁更高尚</span><span>5.1s</span></div>
+<div class='ln' tabindex='0' data-tin='123.20' data-tout='126.40'><span>2:03.2</span><span>不过是 需求不一样</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='126.40' data-tout='129.28'><span>2:06.4</span><span>花开一季 自有它芬芳</span><span>2.9s</span></div>
+<div class='ln' tabindex='0' data-tin='129.60' data-tout='132.80'><span>2:09.6</span><span>菜入一锅 暖了岁月长</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='133.12' data-tout='136.64'><span>2:13.1</span><span>玫瑰白菜 各在各的场</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='136.64' data-tout='142.08'><span>2:16.6</span><span>拼凑出 生活的百样</span><span>5.4s</span></div>
+<div class='ln' tabindex='0' data-tin='142.08' data-tout='146.88'><span>2:22.1</span><span>别问玫瑰 还是白菜强</span><span>4.8s</span></div>
+<div class='ln' tabindex='0' data-tin='147.20' data-tout='151.04'><span>2:27.2</span><span>各有各的 温柔与担当</span><span>3.8s</span></div>
+<div class='ln' tabindex='0' data-tin='151.04' data-tout='156.48'><span>2:31.0</span><span>日子要闻 花香也喝热汤</span><span>5.4s</span></div>
+<div class='ln' tabindex='0' data-tin='156.48' data-tout='160.96'><span>2:36.5</span><span>这样的人生 才够味够长</span><span>4.5s</span></div>
+</div></article>
+<article class='card'><div class='top'><span class='seed'>seed 4</span><span class='len'>2:58.7 · lyrics end 169.0 s</span></div><audio controls preload='none' src='seed4.mp3'></audio><div class='chips'><span class='chip'>intro 17.6 s</span><span class='chip'>longest line 8.0 s</span><span class='chip'>rushed 0</span><span class='chip'>pace cv 0.36</span><span class='chip'>badness 0.11</span></div><div class='lyr'>
+<div class='ln' tabindex='0' data-tin='0.00' data-tout='17.60'><span>0:00.0</span><span>玫瑰开得 娇艳又芬芳</span><span>17.6s</span></div>
+<div class='ln' tabindex='0' data-tin='17.92' data-tout='21.12'><span>0:17.9</span><span>引得蝴蝶 绕着它飞翔</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='21.44' data-tout='24.96'><span>0:21.4</span><span>可灶台上 锅碗在张望</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='25.28' data-tout='27.52'><span>0:25.3</span><span>它填不饱 空空的肚肠</span><span>2.2s</span></div>
+<div class='ln' tabindex='0' data-tin='27.84' data-tout='30.72'><span>0:27.8</span><span>白菜长得 朴素又寻常</span><span>2.9s</span></div>
+<div class='ln' tabindex='0' data-tin='31.04' data-tout='34.56'><span>0:31.0</span><span>沾着泥土 安静立田埂上</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='34.56' data-tout='38.08'><span>0:34.6</span><span>清水一煮 飘起白热浪</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='38.08' data-tout='41.28'><span>0:38.1</span><span>暖了胃 也暖了心房</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='41.60' data-tout='44.48'><span>0:41.6</span><span>玫瑰能插 在漂亮瓶上</span><span>2.9s</span></div>
+<div class='ln' tabindex='0' data-tin='44.48' data-tout='47.36'><span>0:44.5</span><span>装点窗台 添几分风光</span><span>2.9s</span></div>
+<div class='ln' tabindex='0' data-tin='47.36' data-tout='50.56'><span>0:47.4</span><span>但若遇上 辘辘的饥肠</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='50.56' data-tout='56.96'><span>0:50.6</span><span>再香的花 也比不上热汤</span><span>6.4s</span></div>
+<div class='ln' tabindex='0' data-tin='56.96' data-tout='60.80'><span>0:57.0</span><span>白菜没那 夺目的衣裳</span><span>3.8s</span></div>
+<div class='ln' tabindex='0' data-tin='61.12' data-tout='64.96'><span>1:01.1</span><span>却能在寒冬 送来热烫</span><span>3.8s</span></div>
+<div class='ln' tabindex='0' data-tin='64.96' data-tout='70.72'><span>1:05.0</span><span>一口下去 浑身都舒畅</span><span>5.8s</span></div>
+<div class='ln' tabindex='0' data-tin='70.72' data-tout='76.16'><span>1:10.7</span><span>日子的滋味 它最懂体谅</span><span>5.4s</span></div>
+<div class='ln' tabindex='0' data-tin='76.16' data-tout='81.60'><span>1:16.2</span><span>玫瑰虽比 白菜香</span><span>5.4s</span></div>
+<div class='ln' tabindex='0' data-tin='81.92' data-tout='89.92'><span>1:21.9</span><span>却煮不出 暖心的汤</span><span>8.0s</span></div>
+<div class='ln' tabindex='0' data-tin='89.92' data-tout='93.44'><span>1:29.9</span><span>生活里 有诗意飞扬</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='93.44' data-tout='97.28'><span>1:33.4</span><span>也得有 烟火日常</span><span>3.8s</span></div>
+<div class='ln' tabindex='0' data-tin='97.28' data-tout='101.12'><span>1:37.3</span><span>玫瑰再香 白菜平常</span><span>3.8s</span></div>
+<div class='ln' tabindex='0' data-tin='101.12' data-tout='104.64'><span>1:41.1</span><span>各有各的 用场和光</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='104.64' data-tout='108.48'><span>1:44.6</span><span>日子要 浪漫也得实在</span><span>3.8s</span></div>
+<div class='ln' tabindex='0' data-tin='108.80' data-tout='112.96'><span>1:48.8</span><span>两样都有 才叫圆满模样</span><span>4.2s</span></div>
+<div class='ln' tabindex='0' data-tin='112.96' data-tout='118.40'><span>1:53.0</span><span>有人偏爱 玫瑰的鲜亮</span><span>5.4s</span></div>
+<div class='ln' tabindex='0' data-tin='118.72' data-tout='122.24'><span>1:58.7</span><span>有人珍惜 白菜的温良</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='122.56' data-tout='125.44'><span>2:02.6</span><span>不是谁比 谁更高尚</span><span>2.9s</span></div>
+<div class='ln' tabindex='0' data-tin='125.44' data-tout='129.60'><span>2:05.4</span><span>不过是 需求不一样</span><span>4.2s</span></div>
+<div class='ln' tabindex='0' data-tin='129.60' data-tout='136.32'><span>2:09.6</span><span>花开一季 自有它芬芳</span><span>6.7s</span></div>
+<div class='ln' tabindex='0' data-tin='136.32' data-tout='140.16'><span>2:16.3</span><span>菜入一锅 暖了岁月长</span><span>3.8s</span></div>
+<div class='ln' tabindex='0' data-tin='140.16' data-tout='145.92'><span>2:20.2</span><span>玫瑰白菜 各在各的场</span><span>5.8s</span></div>
+<div class='ln' tabindex='0' data-tin='145.92' data-tout='149.12'><span>2:25.9</span><span>拼凑出 生活的百样</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='149.44' data-tout='153.28'><span>2:29.4</span><span>别问玫瑰 还是白菜强</span><span>3.8s</span></div>
+<div class='ln' tabindex='0' data-tin='153.28' data-tout='156.80'><span>2:33.3</span><span>各有各的 温柔与担当</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='157.12' data-tout='164.16'><span>2:37.1</span><span>日子要闻 花香也喝热汤</span><span>7.0s</span></div>
+<div class='ln' tabindex='0' data-tin='164.16' data-tout='168.96'><span>2:44.2</span><span>这样的人生 才够味够长</span><span>4.8s</span></div>
+</div></article>
+<article class='card'><div class='top'><span class='seed'>seed 5</span><span class='len'>3:10.6 · lyrics end 166.4 s</span></div><audio controls preload='none' src='seed5.mp3'></audio><div class='chips'><span class='chip'>intro 20.8 s</span><span class='chip'>longest line 7.7 s</span><span class='chip'>rushed 0</span><span class='chip'>pace cv 0.26</span><span class='chip'>badness 0.08</span></div><div class='lyr'>
+<div class='ln' tabindex='0' data-tin='0.00' data-tout='20.80'><span>0:00.0</span><span>玫瑰开得 娇艳又芬芳</span><span>20.8s</span></div>
+<div class='ln' tabindex='0' data-tin='20.80' data-tout='24.96'><span>0:20.8</span><span>引得蝴蝶 绕着它飞翔</span><span>4.2s</span></div>
+<div class='ln' tabindex='0' data-tin='25.28' data-tout='28.48'><span>0:25.3</span><span>可灶台上 锅碗在张望</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='28.80' data-tout='32.32'><span>0:28.8</span><span>它填不饱 空空的肚肠</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='32.32' data-tout='36.80'><span>0:32.3</span><span>白菜长得 朴素又寻常</span><span>4.5s</span></div>
+<div class='ln' tabindex='0' data-tin='36.80' data-tout='44.48'><span>0:36.8</span><span>沾着泥土 安静立田埂上</span><span>7.7s</span></div>
+<div class='ln' tabindex='0' data-tin='44.80' data-tout='48.32'><span>0:44.8</span><span>清水一煮 飘起白热浪</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='48.32' data-tout='51.52'><span>0:48.3</span><span>暖了胃 也暖了心房</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='51.84' data-tout='55.04'><span>0:51.8</span><span>玫瑰能插 在漂亮瓶上</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='55.36' data-tout='58.56'><span>0:55.4</span><span>装点窗台 添几分风光</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='58.88' data-tout='62.08'><span>0:58.9</span><span>但若遇上 辘辘的饥肠</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='62.08' data-tout='65.60'><span>1:02.1</span><span>再香的花 也比不上热汤</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='65.92' data-tout='69.44'><span>1:05.9</span><span>白菜没那 夺目的衣裳</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='69.44' data-tout='72.64'><span>1:09.4</span><span>却能在寒冬 送来热烫</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='72.64' data-tout='76.16'><span>1:12.6</span><span>一口下去 浑身都舒畅</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='76.16' data-tout='79.68'><span>1:16.2</span><span>日子的滋味 它最懂体谅</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='80.00' data-tout='82.24'><span>1:20.0</span><span>玫瑰虽比 白菜香</span><span>2.2s</span></div>
+<div class='ln' tabindex='0' data-tin='82.56' data-tout='88.32'><span>1:22.6</span><span>却煮不出 暖心的汤</span><span>5.8s</span></div>
+<div class='ln' tabindex='0' data-tin='88.32' data-tout='92.48'><span>1:28.3</span><span>生活里 有诗意飞扬</span><span>4.2s</span></div>
+<div class='ln' tabindex='0' data-tin='92.80' data-tout='96.64'><span>1:32.8</span><span>也得有 烟火日常</span><span>3.8s</span></div>
+<div class='ln' tabindex='0' data-tin='96.64' data-tout='99.84'><span>1:36.6</span><span>玫瑰再香 白菜平常</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='100.16' data-tout='104.32'><span>1:40.2</span><span>各有各的 用场和光</span><span>4.2s</span></div>
+<div class='ln' tabindex='0' data-tin='104.32' data-tout='109.12'><span>1:44.3</span><span>日子要 浪漫也得实在</span><span>4.8s</span></div>
+<div class='ln' tabindex='0' data-tin='109.44' data-tout='112.96'><span>1:49.4</span><span>两样都有 才叫圆满模样</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='113.28' data-tout='118.08'><span>1:53.3</span><span>有人偏爱 玫瑰的鲜亮</span><span>4.8s</span></div>
+<div class='ln' tabindex='0' data-tin='118.40' data-tout='123.20'><span>1:58.4</span><span>有人珍惜 白菜的温良</span><span>4.8s</span></div>
+<div class='ln' tabindex='0' data-tin='123.52' data-tout='126.40'><span>2:03.5</span><span>不是谁比 谁更高尚</span><span>2.9s</span></div>
+<div class='ln' tabindex='0' data-tin='126.72' data-tout='130.24'><span>2:06.7</span><span>不过是 需求不一样</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='130.56' data-tout='134.72'><span>2:10.6</span><span>花开一季 自有它芬芳</span><span>4.2s</span></div>
+<div class='ln' tabindex='0' data-tin='134.72' data-tout='138.24'><span>2:14.7</span><span>菜入一锅 暖了岁月长</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='138.24' data-tout='141.44'><span>2:18.2</span><span>玫瑰白菜 各在各的场</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='141.76' data-tout='146.56'><span>2:21.8</span><span>拼凑出 生活的百样</span><span>4.8s</span></div>
+<div class='ln' tabindex='0' data-tin='146.56' data-tout='152.32'><span>2:26.6</span><span>别问玫瑰 还是白菜强</span><span>5.8s</span></div>
+<div class='ln' tabindex='0' data-tin='152.32' data-tout='156.80'><span>2:32.3</span><span>各有各的 温柔与担当</span><span>4.5s</span></div>
+<div class='ln' tabindex='0' data-tin='157.12' data-tout='160.96'><span>2:37.1</span><span>日子要闻 花香也喝热汤</span><span>3.8s</span></div>
+<div class='ln' tabindex='0' data-tin='161.28' data-tout='166.40'><span>2:41.3</span><span>这样的人生 才够味够长</span><span>5.1s</span></div>
+</div></article>
+<article class='card'><div class='top'><span class='seed'>seed 6</span><span class='len'>3:07.6 · lyrics end 179.8 s</span></div><audio controls preload='none' src='seed6.mp3'></audio><div class='chips'><span class='chip'>intro 24.3 s</span><span class='chip'>longest line 10.6 s</span><span class='chip'>rushed 0</span><span class='chip'>pace cv 0.39</span><span class='chip'>badness 0.13</span></div><div class='lyr'>
+<div class='ln' tabindex='0' data-tin='0.00' data-tout='24.32'><span>0:00.0</span><span>玫瑰开得 娇艳又芬芳</span><span>24.3s</span></div>
+<div class='ln' tabindex='0' data-tin='24.64' data-tout='28.48'><span>0:24.6</span><span>引得蝴蝶 绕着它飞翔</span><span>3.8s</span></div>
+<div class='ln' tabindex='0' data-tin='28.80' data-tout='34.24'><span>0:28.8</span><span>可灶台上 锅碗在张望</span><span>5.4s</span></div>
+<div class='ln' tabindex='0' data-tin='34.24' data-tout='39.36'><span>0:34.2</span><span>它填不饱 空空的肚肠</span><span>5.1s</span></div>
+<div class='ln' tabindex='0' data-tin='39.36' data-tout='43.52'><span>0:39.4</span><span>白菜长得 朴素又寻常</span><span>4.2s</span></div>
+<div class='ln' tabindex='0' data-tin='43.84' data-tout='46.72'><span>0:43.8</span><span>沾着泥土 安静立田埂上</span><span>2.9s</span></div>
+<div class='ln' tabindex='0' data-tin='47.04' data-tout='52.16'><span>0:47.0</span><span>清水一煮 飘起白热浪</span><span>5.1s</span></div>
+<div class='ln' tabindex='0' data-tin='52.48' data-tout='56.96'><span>0:52.5</span><span>暖了胃 也暖了心房</span><span>4.5s</span></div>
+<div class='ln' tabindex='0' data-tin='56.96' data-tout='60.80'><span>0:57.0</span><span>玫瑰能插 在漂亮瓶上</span><span>3.8s</span></div>
+<div class='ln' tabindex='0' data-tin='61.12' data-tout='64.96'><span>1:01.1</span><span>装点窗台 添几分风光</span><span>3.8s</span></div>
+<div class='ln' tabindex='0' data-tin='65.28' data-tout='71.04'><span>1:05.3</span><span>但若遇上 辘辘的饥肠</span><span>5.8s</span></div>
+<div class='ln' tabindex='0' data-tin='71.36' data-tout='78.08'><span>1:11.4</span><span>再香的花 也比不上热汤</span><span>6.7s</span></div>
+<div class='ln' tabindex='0' data-tin='78.08' data-tout='81.28'><span>1:18.1</span><span>白菜没那 夺目的衣裳</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='81.60' data-tout='84.48'><span>1:21.6</span><span>却能在寒冬 送来热烫</span><span>2.9s</span></div>
+<div class='ln' tabindex='0' data-tin='84.80' data-tout='88.00'><span>1:24.8</span><span>一口下去 浑身都舒畅</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='88.00' data-tout='91.52'><span>1:28.0</span><span>日子的滋味 它最懂体谅</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='91.84' data-tout='95.04'><span>1:31.8</span><span>玫瑰虽比 白菜香</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='95.36' data-tout='98.88'><span>1:35.4</span><span>却煮不出 暖心的汤</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='98.88' data-tout='103.68'><span>1:38.9</span><span>生活里 有诗意飞扬</span><span>4.8s</span></div>
+<div class='ln' tabindex='0' data-tin='103.68' data-tout='107.52'><span>1:43.7</span><span>也得有 烟火日常</span><span>3.8s</span></div>
+<div class='ln' tabindex='0' data-tin='107.52' data-tout='112.64'><span>1:47.5</span><span>玫瑰再香 白菜平常</span><span>5.1s</span></div>
+<div class='ln' tabindex='0' data-tin='112.64' data-tout='116.16'><span>1:52.6</span><span>各有各的 用场和光</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='116.48' data-tout='119.68'><span>1:56.5</span><span>日子要 浪漫也得实在</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='120.00' data-tout='123.52'><span>2:00.0</span><span>两样都有 才叫圆满模样</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='123.52' data-tout='126.72'><span>2:03.5</span><span>有人偏爱 玫瑰的鲜亮</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='127.04' data-tout='130.24'><span>2:07.0</span><span>有人珍惜 白菜的温良</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='130.56' data-tout='132.80'><span>2:10.6</span><span>不是谁比 谁更高尚</span><span>2.2s</span></div>
+<div class='ln' tabindex='0' data-tin='132.80' data-tout='135.36'><span>2:12.8</span><span>不过是 需求不一样</span><span>2.6s</span></div>
+<div class='ln' tabindex='0' data-tin='135.68' data-tout='140.16'><span>2:15.7</span><span>花开一季 自有它芬芳</span><span>4.5s</span></div>
+<div class='ln' tabindex='0' data-tin='140.16' data-tout='144.32'><span>2:20.2</span><span>菜入一锅 暖了岁月长</span><span>4.2s</span></div>
+<div class='ln' tabindex='0' data-tin='144.32' data-tout='148.80'><span>2:24.3</span><span>玫瑰白菜 各在各的场</span><span>4.5s</span></div>
+<div class='ln' tabindex='0' data-tin='148.80' data-tout='151.68'><span>2:28.8</span><span>拼凑出 生活的百样</span><span>2.9s</span></div>
+<div class='ln' tabindex='0' data-tin='152.00' data-tout='156.80'><span>2:32.0</span><span>别问玫瑰 还是白菜强</span><span>4.8s</span></div>
+<div class='ln' tabindex='0' data-tin='156.80' data-tout='167.36'><span>2:36.8</span><span>各有各的 温柔与担当</span><span>10.6s</span></div>
+<div class='ln' tabindex='0' data-tin='167.68' data-tout='175.68'><span>2:47.7</span><span>日子要闻 花香也喝热汤</span><span>8.0s</span></div>
+<div class='ln' tabindex='0' data-tin='175.68' data-tout='179.84'><span>2:55.7</span><span>这样的人生 才够味够长</span><span>4.2s</span></div>
+</div></article>
+<article class='card'><div class='top'><span class='seed'>seed 7</span><span class='len'>3:05.8 · lyrics end 185.3 s</span></div><audio controls preload='none' src='seed7.mp3'></audio><div class='chips'><span class='chip'>intro 18.9 s</span><span class='chip'>longest line 9.0 s</span><span class='chip'>rushed 0</span><span class='chip'>pace cv 0.40</span><span class='chip'>badness 0.12</span></div><div class='lyr'>
+<div class='ln' tabindex='0' data-tin='0.00' data-tout='18.88'><span>0:00.0</span><span>玫瑰开得 娇艳又芬芳</span><span>18.9s</span></div>
+<div class='ln' tabindex='0' data-tin='19.20' data-tout='25.28'><span>0:19.2</span><span>引得蝴蝶 绕着它飞翔</span><span>6.1s</span></div>
+<div class='ln' tabindex='0' data-tin='25.60' data-tout='34.56'><span>0:25.6</span><span>可灶台上 锅碗在张望</span><span>9.0s</span></div>
+<div class='ln' tabindex='0' data-tin='34.56' data-tout='39.68'><span>0:34.6</span><span>它填不饱 空空的肚肠</span><span>5.1s</span></div>
+<div class='ln' tabindex='0' data-tin='40.00' data-tout='44.48'><span>0:40.0</span><span>白菜长得 朴素又寻常</span><span>4.5s</span></div>
+<div class='ln' tabindex='0' data-tin='44.80' data-tout='47.36'><span>0:44.8</span><span>沾着泥土 安静立田埂上</span><span>2.6s</span></div>
+<div class='ln' tabindex='0' data-tin='47.68' data-tout='50.88'><span>0:47.7</span><span>清水一煮 飘起白热浪</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='51.20' data-tout='53.44'><span>0:51.2</span><span>暖了胃 也暖了心房</span><span>2.2s</span></div>
+<div class='ln' tabindex='0' data-tin='53.76' data-tout='60.16'><span>0:53.8</span><span>玫瑰能插 在漂亮瓶上</span><span>6.4s</span></div>
+<div class='ln' tabindex='0' data-tin='60.48' data-tout='63.04'><span>1:00.5</span><span>装点窗台 添几分风光</span><span>2.6s</span></div>
+<div class='ln' tabindex='0' data-tin='63.36' data-tout='66.56'><span>1:03.4</span><span>但若遇上 辘辘的饥肠</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='66.88' data-tout='70.08'><span>1:06.9</span><span>再香的花 也比不上热汤</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='70.08' data-tout='74.56'><span>1:10.1</span><span>白菜没那 夺目的衣裳</span><span>4.5s</span></div>
+<div class='ln' tabindex='0' data-tin='74.56' data-tout='77.76'><span>1:14.6</span><span>却能在寒冬 送来热烫</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='78.08' data-tout='81.92'><span>1:18.1</span><span>一口下去 浑身都舒畅</span><span>3.8s</span></div>
+<div class='ln' tabindex='0' data-tin='82.24' data-tout='86.08'><span>1:22.2</span><span>日子的滋味 它最懂体谅</span><span>3.8s</span></div>
+<div class='ln' tabindex='0' data-tin='86.08' data-tout='95.04'><span>1:26.1</span><span>玫瑰虽比 白菜香</span><span>9.0s</span></div>
+<div class='ln' tabindex='0' data-tin='95.36' data-tout='98.56'><span>1:35.4</span><span>却煮不出 暖心的汤</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='98.88' data-tout='101.44'><span>1:38.9</span><span>生活里 有诗意飞扬</span><span>2.6s</span></div>
+<div class='ln' tabindex='0' data-tin='101.76' data-tout='105.92'><span>1:41.8</span><span>也得有 烟火日常</span><span>4.2s</span></div>
+<div class='ln' tabindex='0' data-tin='106.24' data-tout='109.44'><span>1:46.2</span><span>玫瑰再香 白菜平常</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='109.76' data-tout='112.96'><span>1:49.8</span><span>各有各的 用场和光</span><span>3.2s</span></div>
+<div class='ln' tabindex='0' data-tin='113.28' data-tout='116.16'><span>1:53.3</span><span>日子要 浪漫也得实在</span><span>2.9s</span></div>
+<div class='ln' tabindex='0' data-tin='116.48' data-tout='122.24'><span>1:56.5</span><span>两样都有 才叫圆满模样</span><span>5.8s</span></div>
+<div class='ln' tabindex='0' data-tin='122.56' data-tout='126.72'><span>2:02.6</span><span>有人偏爱 玫瑰的鲜亮</span><span>4.2s</span></div>
+<div class='ln' tabindex='0' data-tin='127.04' data-tout='132.80'><span>2:07.0</span><span>有人珍惜 白菜的温良</span><span>5.8s</span></div>
+<div class='ln' tabindex='0' data-tin='133.12' data-tout='136.64'><span>2:13.1</span><span>不是谁比 谁更高尚</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='136.96' data-tout='141.12'><span>2:17.0</span><span>不过是 需求不一样</span><span>4.2s</span></div>
+<div class='ln' tabindex='0' data-tin='141.44' data-tout='144.96'><span>2:21.4</span><span>花开一季 自有它芬芳</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='144.96' data-tout='150.40'><span>2:25.0</span><span>菜入一锅 暖了岁月长</span><span>5.4s</span></div>
+<div class='ln' tabindex='0' data-tin='150.72' data-tout='154.88'><span>2:30.7</span><span>玫瑰白菜 各在各的场</span><span>4.2s</span></div>
+<div class='ln' tabindex='0' data-tin='154.88' data-tout='160.64'><span>2:34.9</span><span>拼凑出 生活的百样</span><span>5.8s</span></div>
+<div class='ln' tabindex='0' data-tin='161.28' data-tout='167.04'><span>2:41.3</span><span>别问玫瑰 还是白菜强</span><span>5.8s</span></div>
+<div class='ln' tabindex='0' data-tin='167.36' data-tout='170.88'><span>2:47.4</span><span>各有各的 温柔与担当</span><span>3.5s</span></div>
+<div class='ln' tabindex='0' data-tin='171.52' data-tout='179.20'><span>2:51.5</span><span>日子要闻 花香也喝热汤</span><span>7.7s</span></div>
+<div class='ln' tabindex='0' data-tin='179.52' data-tout='185.28'><span>2:59.5</span><span>这样的人生 才够味够长</span><span>5.8s</span></div>
+</div></article>
+</section><footer>generated by tools/grid_page.py from g1p5 · play online: https://raw.githack.com/xiaol/LiuBai-RWKV/main/samples/wsb_zh0_cfg1p5_t0p4_20261208/player.html</footer></main><script>
+const cards=[...document.querySelectorAll('.card')];
+for(const c of cards){
+  const a=c.querySelector('audio'), lines=[...c.querySelectorAll('.ln')], box=c.querySelector('.lyr'); let cur=-1;
+  const t0=lines.map(l=>+l.dataset.tin), t1=lines.map(l=>+l.dataset.tout);
+  a.addEventListener('play',()=>{for(const o of cards){if(o!==c){o.querySelector('audio').pause()}} c.classList.add('playing')});
+  a.addEventListener('pause',()=>c.classList.remove('playing'));
+  a.addEventListener('timeupdate',()=>{
+    const t=a.currentTime; let k=-1; for(let i=0;i<t0.length;i++){if(t>=t0[i]&&t<t1[i])k=i}
+    if(k===cur)return; if(cur>=0)lines[cur].classList.remove('on'); cur=k;
+    if(k>=0){lines[k].classList.add('on'); box.scrollTop=lines[k].offsetTop-box.offsetTop-box.clientHeight/3}
+  });
+  lines.forEach(l=>{const go=()=>{a.currentTime=+l.dataset.tin; a.play()}; l.addEventListener('click',go);
+    l.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();go()}})});
+}
+</script></body></html>
