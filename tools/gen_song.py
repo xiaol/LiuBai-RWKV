@@ -205,7 +205,8 @@ def main():
     ap.add_argument("--steps", type=int, default=24)
     ap.add_argument("--adv-temp", type=str, default="0.4", help="temperature of the cursor advance sample (default 0.4: WSB "
                     "prompt 0 grid 2026-12-08, 8 seeds x 0.1..1.6 at cfg 1.5 / 3: 0.1-1.0 stay clean, 1.3+ rush lines; lower T = "
-                    "slower cursor); 1 = the raw head distribution. With --seeds a comma list "
+                    "slower cursor). Without CFG (--cfg off) use 1: low T stalls there (0.1: 8 of 8 seeds held a line ~50 s); "
+                    "1 = the raw head distribution. With --seeds a comma list "
                     "sets one temperature per row, like --cfg: --seeds 0,0 --adv-temp 0.7,1 holds the seed and varies the pace"); ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--seeds", default="", help="generate several seeds of this song as rows of ONE batch ('0,1,2', '0-7', or a count "
                     "N = 0..N-1): the flow step is weight-bound, so this is ~free per extra seed. A ranking (finished, skipped, "

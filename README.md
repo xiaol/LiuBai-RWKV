@@ -10,16 +10,22 @@ This is a work in progress. The numbers below are the measured ones, including t
 
 ## 🎧 Listen
 
-| milestone | what | page |
-|---|---|---|
-| **s1 20k** (2026-11-09) | 16 held-out real songs, whole song (172–281 s) from the text prompt only, CFG 3 | [▶ player](https://raw.githack.com/xiaol/LiuBai-RWKV/main/samples/song_s1_20k_20261109/player.html) · [table](samples/song_s1_20k_20261109/README.md) |
-| MSVAE flow expert, 20k (2026-11-05) | 24 s continuations, MSVAE vs the earlier own-VAE run | [folder](samples/msvae_full1_20k_vs_prod1_20261105/) |
-| R3.1, YuE2 tokens (2026-09-20) | archived pipeline | [▶ player](https://htmlpreview.github.io/?https://github.com/xiaol/LiuBai-RWKV/blob/main/samples/player.html) |
+**[▶ WSB prompt 0 at cfg 1.5, adv-temp 0.4](https://raw.githack.com/xiaol/LiuBai-RWKV/main/samples/wsb_zh0_cfg1p5_t0p4_20261208/player.html)**
+(2026-12-08, checkpoint s310000) · [table](samples/wsb_zh0_cfg1p5_t0p4_20261208/README.md)
 
-**What you will hear at 20k:** the songs are full-length and sound like music in the right language and register. **Lyric adherence
-is not there yet.** Qwen3-ASR letter CER against the given lyrics is 1.18 on average (median 1.06; > 1 means insertions). The
-same scorer gives 0.51 on the real songs' own latents, and the error gets worse later in the song (thirds 0.95 / 1.23 / 1.38).
-The run has continued since then (see [Status](#status)).
+Eight seeds of one WildSongBench prompt (Mandarin, 36 lines, 1306 lyric letters, no timestamps), not cherry-picked. The
+model sets its own pace, and each song stops about 40 s after it reaches the last lyric letter, or earlier if the model fades
+out by itself (171–202 s). While a song plays, the page highlights the lyric line the model is on and shows how long it stayed
+there.
+
+These are the default `gen_song.py` settings. They come from a grid over the same prompt: 8 seeds × cursor temperature
+0.1–1.6 × no CFG / CFG 1.5 / CFG 3. With CFG 1.5 or 3, temperatures 0.1–1.0 were all clean (at most 1 of 8 seeds flagged),
+and 1.3 and up rushed whole verses. Without CFG every temperature had 3 or more of 8 seeds stall on one line or rush, and low
+temperatures were worst (at 0.1 all 8 stalled), so `--cfg off` should be paired with `--adv-temp 1`. The scores track where the model is in the lyrics.
+They do not show whether the words are sung correctly; no ASR score is attached to this page yet.
+
+Earlier milestones (s1 20k, MSVAE and own-VAE comparisons, the archived YuE2-token pipeline):
+[`docs/archive/LISTEN_milestones.md`](docs/archive/LISTEN_milestones.md).
 
 ## How it works
 
@@ -156,8 +162,11 @@ The YuE2-token scripts (`scripts/rwkv_*`, `scripts/train_stage1*`, `tools/yue2_*
 ```bash
 # environment: venvs/yue2 (torch 2.6 cu128) + the MSVAE code and weights (ASLP-lab/MSVAE, MuQ-large-msd-iter)
 venvs/yue2/bin/python tools/gen_song.py --ckpt out/liubai_song/s1/M_ema_s180000.pt --out out/gen/demo \
-    --lyrics my_song.lrc --title "Invisible Boy" --lang eng --style "art pop, piano, female vocals" --cfg 3
+    --lyrics my_song.lrc --title "Invisible Boy" --lang eng --style "art pop, piano, female vocals" --seeds 8
 ```
+
+Defaults: CFG 1.5, cursor temperature `--adv-temp 0.4`. Without CFG (`--cfg off`) use `--adv-temp 1`. `--seeds 8` generates eight seeds in one
+batch for about the cost of one and prints a ranking by cursor pace. `tools/grid_page.py` turns a run into a listening page.
 
 The s1 checkpoints (10.3 GB bf16 EMA each) are not published yet.
 

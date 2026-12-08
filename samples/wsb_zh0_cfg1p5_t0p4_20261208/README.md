@@ -4,7 +4,7 @@
 
 WildSongBench prompt 0 (style request `搞怪,Male Vocals,Mandarin`, 1306 lyric letters, untimed), checkpoint `M_ema_s310000.pt` (step 310000), cfg 1.5, adv-temp 0.4, 24 flow steps, 8 seeds in one batch, not cherry-picked. Cursor stats only (no ASR): intro = time on line 1, longest = longest later line, rushed = lines under 40 ms/letter, badness = gen_song.py --seeds score (lower is better).
 
-These are the new gen_song.py defaults (2026-12-08). Cursor-only scores: whether the sung words match the lyrics is not measured here.
+These are the new gen_song.py defaults (2026-12-08). Without CFG, use adv-temp 1: low temperatures stall there. Cursor-only scores: whether the sung words match the lyrics is not measured here.
 
 | seed | length | lyrics end | intro | longest line | rushed | badness |
 |---|---|---|---|---|---|---|
@@ -21,8 +21,14 @@ Grid (same prompt, 8 seeds per cell):
 
 | run | adv-temp | mean badness | bad rows | rushed lines | mean longest line | lyrics end |
 |---|---|---|---|---|---|---|
-| no CFG | 0.7 | 0.42 | 3/8 | 3 | 19.8 s | 210 s |
-| no CFG | 1 | 0.46 | 3/8 | 7 | 18.2 s | 180 s |
+| no CFG, 16-row batch | 0.7 | 0.42 | 3/8 | 3 | 19.8 s | 210 s |
+| no CFG, 16-row batch | 1 | 0.46 | 3/8 | 7 | 18.2 s | 180 s |
+| no CFG, 48-row batch | 0.1 | 2.06 | 8/8 | 51 | 51.3 s | 216 s |
+| no CFG, 48-row batch | 0.4 | 1.41 | 4/8 | 42 | 15.0 s | 197 s |
+| no CFG, 48-row batch | 0.7 | 1.27 | 5/8 | 35 | 29.1 s | 200 s |
+| no CFG, 48-row batch | 1 | 0.58 | 3/8 | 9 | 16.4 s | 173 s |
+| no CFG, 48-row batch | 1.3 | 1.42 | 7/8 | 84 | 9.8 s | 120 s |
+| no CFG, 48-row batch | 1.6 | 1.69 | 8/8 | 120 | 5.3 s | 80 s |
 | cfg 1.5 | 0.1 | 0.09 | 0/8 | 0 | 7.5 s | 168 s |
 | cfg 1.5 | 0.4 | 0.16 | 0/8 | 0 | 10.2 s | 173 s |
 | cfg 1.5 | 0.7 | 0.13 | 0/8 | 0 | 9.0 s | 166 s |
