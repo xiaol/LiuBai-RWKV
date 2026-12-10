@@ -81,6 +81,53 @@ def block_target(song, cs, i, blk, prior_spl=None):
     )
 
 
+def pace_prior(spec, shelf_spl):
+    """Seconds of audio per lyric letter for the pace target: the take's own
+    setting, else the shelf median (either may be None)."""
+    spl = spec.get("spl")
+    return float(spl) if spl else shelf_spl
+
+
+# modes whose cursor is aimed at a pace target (vae/pace.py); the rest follow
+# the advance logits, so a target would be ignored
+AIMING = ("tilt", "auto", "det")
+
+
+class Calibrator:
+    """The model's own pace, measured on a take's first blocks, then held.
+
+    Tilt/Auto need a target number. With the slider on "model" the take sings
+    free for `warm` blocks after its cursor starts, then aims at the letters per
+    block it actually made. Falls back to the shelf (or nothing) when the lyric
+    never gets going.
+    """
+
+    MIN_LETTERS = 12                     # below this the measurement is noise
+
+    def __init__(self, warm=60, give_up=240):
+        self.warm = int(warm)
+        self.give_up = int(give_up)      # blocks of nothing before the fallback
+        self.i0 = None                   # block the cursor started moving
+        self.cs0 = 0
+        self.rate = None                 # letters per block, once measured
+
+    def target(self, cs, i, fallback):
+        """-> letters per block to aim at, None to run free this block."""
+        if self.rate is not None:
+            return self.rate
+        if self.i0 is None:
+            if cs <= 0:
+                return fallback if (fallback is not None and i >= self.give_up) else None
+            self.i0, self.cs0 = i, cs
+        blocks, letters = i - self.i0, cs - self.cs0
+        if blocks >= self.warm and letters >= self.MIN_LETTERS:
+            self.rate = min(max(letters / float(blocks), 0.01), 32.0)
+            return self.rate
+        if blocks >= self.give_up and letters < self.MIN_LETTERS:
+            return fallback
+        return None
+
+
 class Engine:
     def __init__(self, ckpt, data):
         self.ckpt = Path(ckpt)
@@ -286,20 +333,37 @@ class Engine:
         phrasing = self.phrasing
         auto = spec["auto_dur"] > 0
         known = not auto
-        prior = length_prior(self.data)
+        prior = pace_prior(spec, length_prior(self.data))
+        warm = 120 if spec.get("adv_mode") == "tilt" else 60
+        cals = [Calibrator(warm=warm) if self._calibrates(spec, s) else None for s in songs]
         pacers = [Pacer(s.get("mode", "const"), s.get("temp", 0.4), s.get("temp_end"))
                   for s in songs]
         try:
             self._blocks(songs, spec, progress, cancelled, cache, z, cs, adv, traj, jump,
                          nullw, nulla, gens, ts, two, usecfg, guide, RR, R, cap, D, dev, t0,
-                         phrasing, auto, known, prior, pacers)
+                         phrasing, auto, known, prior, pacers, cals)
         finally:
             del cache, graph, z
             torch.cuda.empty_cache()
 
+    @staticmethod
+    def _target(song, cs, i, blk, prior, cal):
+        """The pace target for this block. A calibrating take runs free (None)
+        until it has measured its own pace, with the shelf as the late fallback."""
+        want = block_target(song, cs, i, blk, prior)
+        return want if cal is None else cal.target(cs, i, prior and blk / prior)
+
+    def _calibrates(self, spec, song):
+        """The take aims itself: Tilt/Auto/Metronome, an unstamped lyric, and the
+        slider left on 'model' (no letter time set)."""
+        return (spec.get("spl") is None
+                and spec.get("adv_mode") in AIMING
+                and not song.get("timed")
+                and len(song.get("ids") or []) >= Calibrator.MIN_LETTERS)
+
     def _blocks(self, songs, spec, progress, cancelled, cache, z, cs, adv, traj, jump,
                 nullw, nulla, gens, ts, two, usecfg, guide, RR, R, cap, D, dev, t0,
-                phrasing, auto, known, prior, pacers):
+                phrasing, auto, known, prior, pacers, cals):
         torch, G, M = self.torch, self.G, self.M
         graph = None
         blk = G.BLK / G.RATE
@@ -327,7 +391,7 @@ class Engine:
                 pacers[r].sample(
                     lg[r],
                     progress=cs[r] / max(len(s["ids"]), 1),
-                    target=block_target(s, cs[r], i, blk, prior),
+                    target=self._target(s, cs[r], i, blk, prior, cals[r]),
                     generator=g,
                     intro=bool(cs[r] == 0),
                 )
@@ -398,6 +462,8 @@ class Engine:
                 s["dur"] = round(s["NB"] * G.BLK / G.RATE, 2)
                 s["fade"] = 4.0
         for r, s in enumerate(songs):
+            rate = cals[r].rate if cals[r] else None
+            s["spl"] = round(blk / rate, 3) if rate else None   # what the take aimed at
             s["adv"] = int(adv[r])
             s["letters"] = len(s["ids"])
             s["end_pos"] = int(cs[r])
@@ -457,7 +523,7 @@ class Engine:
             takes.append(dict(
                 file=name, seed=s["seed"], dur=round(float(s["dur"]), 2), end=end,
                 letters=s["letters"], end_pos=s["end_pos"], skipped=s["skipped"],
-                score=score,
+                score=score, spl=s.get("spl"),
                 lines=[dict(text=x["text"], t_in=x["t_in"], t_out=x["t_out"], nlet=x.get("nlet") or 0)
                        for x in s.get("sung") or []],
                 peaks=_peaks(y),
@@ -471,7 +537,7 @@ class Engine:
             request=spec["request"], instrumental=spec["instrumental"],
             cfg=spec["cfg"], adv_temp=spec["adv_temp"],
             adv_mode=spec.get("adv_mode", "const"), adv_temp_end=spec.get("adv_temp_end"), steps=spec["steps"],
-            no_dur=spec["no_dur"], auto_dur=spec["auto_dur"],
+            no_dur=spec["no_dur"], auto_dur=spec["auto_dur"], spl=spec.get("spl"),
             ckpt=self.ckpt.name, ckpt_step=self.step, prompt=prompt, trimmed=trimmed,
             slug=slug(title), takes=takes,
         )
