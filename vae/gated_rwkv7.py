@@ -24,6 +24,7 @@ import torch.utils.checkpoint
 from .rwkv import wkv7, wkv7_ref
 from .renderer import t_embed
 from .gated_nar import layout as _layout, gather, LoRA, LocalAttn, _fshift, fread
+from .cursor_lm import STANZA                                             # id only (cursor_lm imports rwkv / renderer / model, not this)
 
 N_HEAD = 64
 
@@ -184,9 +185,11 @@ class LiuBaiH(nn.Module):
     mode = "cursor"
 
     def __init__(s, n_layer=32, C=2560, vocab=65536, dims=(96, 96, 64, 320), latent=64, blk=4, lora=64, dc=256, wb=4, wf=20,
-                 max_adv=24, iso=False, lattn=False, da=512, n_mark=0):
+                 max_adv=24, iso=False, lattn=False, da=512, n_mark=0, n_stanza=False):
         super().__init__(); s.latent, s.blk, s.wb, s.wf, s.max_adv, s.iso, s.lattn, s.C = latent, blk, wb, wf, max_adv, iso, lattn, C
         s.n_mark = n_mark                                                 # phrasing marks (vae/lyric_marks.py), ids N_CTC + 2 ..
+        s.n_stanza = bool(n_stanza and n_mark)                            # stanza break (cursor_lm.STANZA): its own row
+        assert not s.n_stanza or n_mark, "stanza needs the mark table"
         s.emb = nn.Embedding(vocab, C); s.ln_out = nn.LayerNorm(C); s.head = nn.Linear(C, vocab, bias=False)
         s.blocks = nn.ModuleList(Block(C, i, dims, lora, dc, lattn, da) for i in range(n_layer))
         s.inp = nn.Linear(latent * blk, C); s.bos = nn.Parameter(torch.zeros(C)); s.kind = nn.Embedding(2, C)   # audio A / F rows
@@ -196,6 +199,7 @@ class LiuBaiH(nn.Module):
         from .cursor_lm import N_CTC
         s.wl = nn.Embedding(N_CTC + 2, 64); s.wpos = nn.Parameter(torch.randn(wb + wf, 64) * 0.02); s.win = nn.Linear((wb + wf) * 64, C)
         if n_mark: s.wx = nn.Embedding(n_mark, 64)                       # own table: checkpoints without marks load as they are
+        if s.n_stanza: s.wz = nn.Embedding(1, 64)                        # STANZA: new param, so 6-row wx checkpoints load as they are
         s.adv = nn.Linear(C, max_adv); s.adv_emb = nn.Embedding(max_adv + 1, C)                  # id max_adv = null
         if lattn: s.cin = nn.Linear(latent, C); s.cpos = nn.Parameter(torch.randn(blk, C) * 0.02); s.lmem = nn.Linear(64, C)
         s.D = latent * blk
@@ -215,10 +219,13 @@ class LiuBaiH(nn.Module):
         return [k for k in miss if not k.endswith(("_f.weight", "_f.bias")) or "mod" in k]
 
     def lemb(s, lyr):
-        """cursor window ids -> [.., 64]: letters / PAD / END / NULL from wl, phrasing marks (>= N_CTC + 2) from wx"""
+        """cursor window ids -> [.., 64]: letters / PAD / END / NULL from wl, phrasing marks (>= N_CTC + 2) from wx, STANZA from wz"""
         if not s.n_mark: return s.wl(lyr)
         k = s.wl.num_embeddings; m = lyr >= k
-        return torch.where(m[..., None], s.wx((lyr - k).clamp(0, s.n_mark - 1)), s.wl(lyr.clamp(max=k - 1)))
+        e = torch.where(m[..., None], s.wx((lyr - k).clamp(0, s.n_mark - 1)), s.wl(lyr.clamp(max=k - 1)))
+        if s.n_stanza:
+            e = torch.where((lyr == STANZA)[..., None], s.wz.weight[0], e)
+        return e
 
     def forward(s, z, xt, t, lay, lyr=None, a_c=None, gidx=None, txt=None):
         """z [B,NB,D] clean blocks (z[:, :-1] read), xt [B,K,blk,latent] noisy frames of the blocks lay["nar"], t [B,K], lyr [B,NB,W]

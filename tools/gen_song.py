@@ -52,9 +52,11 @@ def read_lyrics(path, with_marks=False):
     is repeated at each; timed lines are sorted by time. LRC ID tags ([ti:...], [ar:...]) are skipped.
     with_marks: also -> marks [(t0, "[Verse 1]")], the bracket-only lines (Suno section / performance directives), each at the
     time of the next sung line as tools/ingest_suno94k.py does (untimed lyrics: at the next line's index, which keeps the order
-    in the prompt; trailing marks after the last line). Without it bracket lines are dropped, as before."""
-    out, marks, pend = [], [], []
+    in the prompt; trailing marks after the last line); and -> stanza, one bool per line: a blank line in the file precedes it
+    (user 2026-12-10: a blank line is a stanza break, STANZA mark; a line that is only spaces counts too)."""
+    out, marks, pend, stanza, blank = [], [], [], [], False
     for l in open(path, encoding="utf-8"):
+        if not l.strip(): blank = True; continue                          # blank / spaces-only line: a stanza break
         l = l.strip(); tl = []
         while (m := LRC.match(l)):
             tl.append(int(m.group(1)) * 60 + int(m.group(2)) + (float("0." + m.group(3)) if m.group(3) else 0.0)); l = l[m.end():].strip()
@@ -65,13 +67,14 @@ def read_lyrics(path, with_marks=False):
         ts_ = tl or [None]
         for t in ts_:
             marks += [(t if t is not None else float(len(out)), x) for x in pend]
-            out.append((t, l))
+            out.append((t, l)); stanza.append(blank); blank = False
         pend = []
     if pend:
         tl = [t for t, _ in out if t is not None]
         marks += [((max(tl) + 1.0) if tl else float(len(out)), x) for x in pend]
-    if out and all(t is not None for t, _ in out): out.sort(key=lambda r: r[0])
-    return (out, marks) if with_marks else out
+    if out and all(t is not None for t, _ in out):
+        order = sorted(range(len(out)), key=lambda i: out[i][0]); out = [out[i] for i in order]; stanza = [stanza[i] for i in order]
+    return (out, marks, stanza) if with_marks else out
 
 
 def letters(lines):
@@ -97,10 +100,12 @@ def dev_songs(data, n, max_sec, min_lines=4):
 
 
 def song_entry(m, max_sec):
+    from vae import lyric_marks as LM
     dur = min(m["dur"], max_sec); L = [l for l in m["lines"] if l["t0"] < dur - 2]
     return dict(meta=m, lines=[(l["t0"], l["text"]) for l in L],          # cleaned text: letters() builds the cursor from it
                 plines=[(l["t0"], l.get("prompt") or l["text"]) for l in L],   # as training: suno94k keeps "... [ad-lib]"
                 marks=[(t, x) for t, x in (m.get("marks") or []) if t < dur],  # suno94k [verse] / [guitar solo]
+                stanza=LM.stanza_flags([l["t0"] for l in L], [l.get("t1") for l in L]),   # as training: silence >= 6 s
                 t1=[min(l.get("t1") or l["t0"] + 5, dur) for l in L], dur=dur, name=m["id"])
 
 
@@ -141,12 +146,16 @@ def wsb_songs(path, idx, sec_per_line, max_sec, style_field=False, targets=WSB_T
         i = r["prompt_index"]
         if idx and i not in idx: continue
         t = T.get(i) or {}
-        lines = [(None, x.strip()) for x in (t.get("reference_lyrics") or r["lyrics"]).splitlines() if x.strip()]
+        rows = (t.get("reference_lyrics") or r["lyrics"]).splitlines()          # blank lines kept: stanza breaks (STANZA)
+        lines, stanza, blank = [], [], False
+        for x in rows:
+            if not x.strip(): blank = True; continue
+            lines.append((None, x.strip())); stanza.append(blank); blank = False
         dur = min(max_sec, 20.0 + sec_per_line * len(lines))
         style = " ".join(r["style"].split())
         meta = dict(lang=WSB_LANG.get(t.get("lang"), WSB_LANG.get(t.get("lang", ""), "")) or wsb_lang(style),
                     style=style if style_field else "")
-        out.append(dict(meta=meta, lines=lines, t1=[None] * len(lines), dur=dur, name=f"wsb{i:03d}", wsb=i,
+        out.append(dict(meta=meta, lines=lines, stanza=stanza, t1=[None] * len(lines), dur=dur, name=f"wsb{i:03d}", wsb=i,
                         request=None if style_field else style))
     return out
 
@@ -253,7 +262,7 @@ def main():
     elif args.test: songs = test_songs(args.test, args.max_sec)
     elif args.dev: songs = dev_songs(args.data, args.dev, args.max_sec)
     else:
-        lines, lmarks = read_lyrics(args.lyrics, with_marks=True) if args.lyrics and not args.instrumental else ([], [])
+        lines, lmarks, lstanza = read_lyrics(args.lyrics, with_marks=True) if args.lyrics and not args.instrumental else ([], [], [])
         if not args.suno_marks: lmarks = []
         plines = None
         if args.suno_marks:   # as tools/ingest_suno94k: inline "[ad-lib]" directives stay in the prompt text, not in the cursor letters
@@ -263,7 +272,8 @@ def main():
         meta = dict(title=args.title, artists=args.artist, album=args.album, lang=args.lang, style=args.style,
                     is_live=True if args.live else None,     # not "false": suno94k (the only songs with style:) never has is_live
                     instrumental=args.instrumental)
-        songs = [dict(meta=meta, lines=lines, plines=plines, marks=lmarks, t1=[None] * len(lines), dur=dur, name=re.sub(r"\W+", "_", args.title or "song").strip("_")[:40] or "song")]
+        songs = [dict(meta=meta, lines=lines, plines=plines, marks=lmarks, t1=[None] * len(lines), dur=dur, stanza=lstanza,
+                      name=re.sub(r"\W+", "_", args.title or "song").strip("_")[:40] or "song")]
     seeds = parse_seeds(args.seeds)
     cfgs = [float(x) for x in str(args.cfg).replace(" ", "").split(",")] if args.cfg is not None else []
     temps = [float(x) for x in str(args.adv_temp).replace(" ", "").split(",")]
@@ -296,9 +306,11 @@ def main():
 
     sd = torch.load(args.ckpt, map_location="cpu", mmap=True, weights_only=False); ta = sd["args"]
     marks = bool(ta.get("marks", 0))                                     # phrasing marks (vae/lyric_marks.py) in the cursor
-    for s in songs: s["ids"], s["lstart"] = LM.song_ids([x for _, x in s["lines"]]) if marks else letters(s["lines"])
+    stanza = bool(ta.get("stanza", 0)) and marks                         # stanza break as STANZA (own token) instead of BREAK
+    for s in songs: s["ids"], s["lstart"] = LM.song_ids([x for _, x in s["lines"]], stanza=s.get("stanza") if stanza else None) if marks else letters(s["lines"])
     with torch.device("meta"):                                           # no fp32 host copy / random init of 5.1B params
-        M = LiuBaiH(**(ta.get("tiny_cfg") or dict(lora=ta.get("lora", 0))), blk=ta.get("blk", 8), n_mark=N_MARK if marks else 0)
+        M = LiuBaiH(**(ta.get("tiny_cfg") or dict(lora=ta.get("lora", 0))), blk=ta.get("blk", 8), n_mark=N_MARK if marks else 0,
+                    n_stanza=stanza)
     M.load_state_dict(sd["M"], assign=True); M = M.to(torch.bfloat16).eval()
     if args.devices: M.place([f"cuda:{d}" for d in args.devices.split(",")]); args.no_graph = True; dev = f"cuda:{args.devices.split(',')[0]}"
     else: M = M.to(dev)

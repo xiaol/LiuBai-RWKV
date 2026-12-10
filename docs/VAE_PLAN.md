@@ -642,3 +642,22 @@ words (5.2k inserted syllables in 4 shards, 100 % of rows still match). Kana ー
 unchanged (YRC overlay and the CER scorers still use it).
 Still open (needs re-alignment, s1 paused for 1.5-3 days): G2P / phonemes (kanji read as Mandarin, polyphones), exact
 timing of the numerals.
+
+### 2026-12-10 stanza breaks as their own token (s1: next restart, `--stanza 1`)
+User: "how do we treat the lyrics with double \n\n, or multiline spacing, this should have unique token too". Before this, a
+blank line had no representation: the ingest kept only (t0, t1, text), so it survived as silence in `lyrics` (a `""` inserted
+at gaps >= GAP_S 6 s, tools/ingest_lrc_corpus.py) but never reached the cursor; `song_ids` joined every line pair with one
+BREAK, and untimed blank lines were dropped outright. Measured: 3.0 % of all line gaps in 2.5k lyric metas are >= 6 s
+(~4.5 % per song).
+Fix: `STANZA` = id N_CTC + 8, own 1-row table `LiuBaiH.wz` (init = the BREAK row), so the six `wx` rows keep their ids and a
+235k-era checkpoint still loads (allow_partial_load; a plain resume asserts wx row count and wz presence, otherwise it says to
+use a restart script). Source of the flag is the ingest's own rule (`lyric_marks.stanza_flags`: silence >= 6 s, or line start
+to start >= 10 s) — no re-alignment, no second data pass. Training: `crop_marked(..., stanza=True)` writes STANZA instead of
+BREAK and times it 1.2 s after the line's last letter (clamped by the next line's first letter), so the cursor waits out the
+rest of the silence on the token. `song_ids(texts, stanza=)` also turns an empty / letters-free text into STANZA, so blank
+lines in untimed files work. Generation: `gen_song.read_lyrics` keeps a blank-line flag per line (and wsb keeps blank lines
+in `reference_lyrics`); dev / test songs take the flag from their timing, like training. On 40 real shard songs: 1612 breaks
+-> 1528 BREAK + 84 STANZA (5.2 %), monotonic timings, no other id changed; tests in `vae/test_lyric_stanza.py`.
+Open: the end-to-end tiny resume test and the actual restart are blocked by the 2026-12-05 unattended driver upgrade: a NEW
+process cannot init NCCL on this host (`nvmlInit_v2() failed: Driver/library version mismatch`; a bare all_reduce fails the
+same way), so restart = reboot + remount /models + `scripts/restart_song_s1_stanza.sh` (no AT). Running s1 is unaffected.

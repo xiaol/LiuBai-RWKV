@@ -7,6 +7,8 @@ classes (median start -> next start, YRC word timing of 1500 songs; plain syllab
   STOP    . ! ? 。 ！ ？                                                                                         0.55 s
   HOLD    ~ ～ 〜 … ..                                                                                           2.11 s
   BREAK   line break                                                                                           1.21 s
+  STANZA  stanza break: a blank line in the lyrics, i.e. silence >= 6 s after the previous line or >= 10 s start to start
+          (stanza_flags, the rule the stored `lyrics` text uses); cursor holds 1.2 s, then waits out the silence   own token
   OPEN / CLOSE  ( ) （ ） [ ]: backing vocal / ad-lib inside a line ("Pop~ (pop) Pop~ (hoo hoo~)")
 A gap between two words keeps at most one of PAUSE / STOP / HOLD (the longest), ordered CLOSE, pause class, OPEN. Before a
 line's first word only OPEN is kept; after its last word CLOSE and HOLD (BREAK follows). Words are
@@ -20,7 +22,7 @@ through the gap; OPEN takes the start of the word after it. Gaps without a mark 
 import re, unicodedata
 import numpy as np
 from .data import roman_char, encode_text
-from .cursor_lm import PAUSE, STOP, HOLD, BREAK, OPEN, CLOSE
+from .cursor_lm import PAUSE, STOP, HOLD, BREAK, OPEN, CLOSE, STANZA
 from .align_words import SPACE
 
 CJK_ALL = "぀-ヿ㐀-䶿一-鿿가-힯"                           # = vae.data.romanise's CJK classes
@@ -33,6 +35,19 @@ RANK = {PAUSE: 1, STOP: 2, HOLD: 3}
 EXTRA = dict(zip("一二三四五六七八九十百千零〇两壹贰叁肆伍陆柒捌玖拾佰仟陌阡漆廿卅仨幺壱弐",
                  "yi er san si wu liu qi ba jiu shi bai qian ling ling liang yi er san si wu liu qi ba jiu shi bai qian mo qian qi nian sa sa yao yi er".split()))
 LONG = "ーｰ"                                                           # kana long vowel: a held note -> HOLD (no letters)
+STANZA_GAP, STANZA_RUN = 6.0, 4.0   # s: same stanza rule as tools/ingest_lrc_corpus.py (a blank line in the stored `lyrics`):
+#                                     silence after a line >= 6 s, or line start to line start >= 10 s
+
+
+def stanza_flags(t0, t1=None):
+    """line starts (s) and ends -> one bool per line (the first always False): True = a stanza break comes before that line;
+    the rule is the ingest's, so a blank line in the stored text and a stanza mark here are the same event. A None end
+    (a line without t1) only falls back to the start-to-start rule"""
+    out = [False]
+    for i in range(1, len(t0)):
+        gap = t1 is not None and t1[i - 1] is not None and t0[i] - t1[i - 1] >= STANZA_GAP
+        out.append(bool(gap or t0[i] - t0[i - 1] >= STANZA_GAP + STANZA_RUN))
+    return out
 
 
 def mark_classes(s):
@@ -89,14 +104,15 @@ def line_ids(text):
     return out + gaps[-1] if words else []
 
 
-def song_ids(texts):
-    """lines -> ids joined by BREAK, start index of each line (None if it has no letters) (= tools/gen_song.letters)"""
-    ids, starts = [], []
-    for t in texts:
+def song_ids(texts, stanza=None):
+    """Return joined ids and line starts. With stanza flags, a flagged or letters-free line marks a stanza boundary.
+    Without flags, use BREAK at every join for older checkpoints."""
+    ids, starts, pend = [], [], False
+    for i, t in enumerate(texts):
         li = line_ids(t)
-        if not li: starts.append(None); continue
-        if ids: ids.append(BREAK)
-        starts.append(len(ids)); ids += li
+        if not li: starts.append(None); pend = True; continue
+        if ids: ids.append(STANZA if stanza is not None and (pend or stanza[i]) else BREAK)
+        starts.append(len(ids)); ids += li; pend = False
     return ids, starts
 
 
@@ -135,17 +151,19 @@ def fill_new(old, words, new, f0, f1, rate):
     return W
 
 
-def crop_marked(ids, st, tab, c0, F_, marks, rate):
-    """= vae.train_liubai_h.crop_letters with phrasing marks: marks = match_lines(...) per tab row"""
+def crop_marked(ids, st, tab, c0, F_, marks, rate, stanza=False):
+    """= vae.train_liubai_h.crop_letters with phrasing marks: marks = match_lines(...) per tab row; stanza: a break before a
+    line whose silence / distance from the previous one is a stanza break (stanza_flags) becomes STANZA instead of BREAK"""
     full = [(t, mk) for t, mk in zip(tab, marks) if t[0] >= c0 and t[2] <= c0 + F_]
+    sf = stanza_flags([t[0] / rate for t, _ in full], [t[1] / rate for t, _ in full]) if stanza else [False] * len(full)
     mask = np.ones(F_, bool)
     for t in tab:
         if t[2] > c0 and t[0] < c0 + F_ and not (t[0] >= c0 and t[2] <= c0 + F_):
             mask[max(0, t[0] - c0):max(0, min(F_, t[2] - c0))] = False
-    d_in, d_brk, eps = 0.35 * rate, 0.6 * rate, 0.1 * rate
+    d_in, d_brk, d_st, eps = 0.35 * rate, 0.6 * rate, 1.2 * rate, 0.1 * rate
     after = lambda w0, wl, nxt, d: min(nxt, max(wl + eps, w0 + d))   # mark after a word: first / last letter start, next letter
     out_i, out_s = [], []; prev = None; trail_prev_marks = []            # prev = (first, last letter start) of the previous word
-    for t, mk in full:
+    for (t, mk), brk in zip(full, sf):
         seg = ids[int(t[3]):int(t[4])].tolist(); s = (st[int(t[3]):int(t[4])] - c0).astype(np.float64)
         words, cur = [], []                                               # (ids, starts) per word
         for c, x in zip(seg, s):
@@ -157,9 +175,10 @@ def crop_marked(ids, st, tab, c0, F_, marks, rate):
             words = fill_new(words, mk[0], mk[2], t[0] - c0, t[2] - c0, rate); gaps = mk[1]
         else: gaps = [[] for _ in range(len(words) + 1)]
         if out_i:
-            nxt = words[0][0][1]
+            nxt = words[0][0][1]; st_ = bool(brk and mk is not None)
             for m in trail_prev_marks: out_i.append(m); out_s.append(after(prev[0], prev[1], nxt, d_in))
-            out_i.append(BREAK if mk is not None else SPACE); out_s.append(after(prev[0], prev[1], nxt, d_brk) if mk is not None else nxt)
+            out_i.append((STANZA if st_ else BREAK) if mk is not None else SPACE)
+            out_s.append(after(prev[0], prev[1], nxt, d_st if st_ else d_brk) if mk is not None else nxt)
         for m in gaps[0]: out_i.append(m); out_s.append(words[0][0][1])
         for k, w in enumerate(words):
             for c, x in w: out_i.append(c); out_s.append(x)

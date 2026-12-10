@@ -48,7 +48,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]; sys.path.insert(0, str(ROOT)); sys.path.insert(0, str(ROOT / "tools"))
 from vae.data import romanise, L2I  # noqa: E402
 from vae import lyric_marks as LM  # noqa: E402
-from vae.cursor_lm import PAUSE, STOP, HOLD, BREAK, OPEN, CLOSE  # noqa: E402
+from vae.cursor_lm import PAUSE, STOP, HOLD, BREAK, OPEN, CLOSE, STANZA  # noqa: E402
 from vae.align_words import SPACE  # noqa: E402
 from vae import song_prompt as SP  # noqa: E402
 
@@ -58,7 +58,8 @@ CJK = re.compile(r"[぀-ヿ㐀-䶿一-鿿가-힯]")
 HAN = re.compile(r"[㐀-䶿一-鿿]")
 MARK_NAME = {PAUSE: ", ", STOP: ". ", HOLD: "~", BREAK: " / ", OPEN: "(", CLOSE: ")", SPACE: " "}
 I2L = {i: c for c, i in L2I.items()}
-MARK_SEC = {PAUSE: 0.63, STOP: 0.55, HOLD: 2.11, BREAK: 1.21}      # median start -> next start (lyric_marks.py docstring)
+MARK_SEC = {PAUSE: 0.63, STOP: 0.55, HOLD: 2.11, BREAK: 1.21, STANZA: 6.0}   # median start -> next start (lyric_marks.py docstring;
+#                                                                              STANZA = the stanza rule's silence, >= 6 s)
 SYL_SEC, INTRO, OUTRO, LETTERS_PER_SEC, MAX_TOK = 0.30, 15.0, 20.0, 2.2, 1536   # suno94k: 300-420 letters -> median 162 s
 SECTIONS = (r"intro|verse|pre[- ]?chorus|chorus|post[- ]?chorus|bridge|hook|refrain|outro|interlude|breakdown|drop|"
             r"instrumental|solo|final chorus|ending")
@@ -398,9 +399,9 @@ def main():
     dst = Path("/tmp") / (src.stem + ".lint" + src.suffix) if a.no_fix else out
     dst.write_text(render(entries), encoding="utf-8")
 
-    lines, marks = GS.read_lyrics(str(dst), with_marks=True)
+    lines, marks, lstanza = GS.read_lyrics(str(dst), with_marks=True)
     cur = [(t, " ".join(re.sub(r"\[[^\]]*\]", " ", x).split()) or x) for t, x in lines]   # = gen_song --suno-marks
-    ids, _ = LM.song_ids([x for _, x in cur])
+    ids, _ = LM.song_ids([x for _, x in cur], stanza=lstanza)
     timed = bool(cur) and all(t is not None for t, _ in cur)
     print(f"== {src}  ->  {dst}{'  (report only)' if a.no_fix else ''}")
     for l in log: print("  " + l)
