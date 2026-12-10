@@ -153,6 +153,14 @@ def prepare(spec, rng=None):
     else:
         adv_end = adv
 
+    # Seconds of audio per lyric letter for Tilt / Auto / Metronome on an unstamped
+    # lyric. None = "model": the take sings free for a while, measures its own pace
+    # and aims at that (engine.Calibrator), with the shelf only as a late fallback.
+    raw_spl = spec.get("spl")
+    sentinel = raw_spl is None or (isinstance(raw_spl, str)
+                                   and raw_spl.strip().lower() in ("", "model", "self", "auto"))
+    spl = None if sentinel else _num(spec, "spl", 0.16, 0.05, 2.0, "Letter time")
+
     steps = int(_num(spec, "steps", 24, 8, 32, "Flow steps"))
     max_sec = _num(spec, "max_sec", 300, 12, 300, "Maximum length")
     if instrumental:
@@ -178,6 +186,6 @@ def prepare(spec, rng=None):
     return dict(
         title=title, style=style, lyrics=lyrics, instrumental=instrumental,
         lang=lang, request=request, cfg=cfg, adv_temp=adv, adv_mode=adv_mode,
-        adv_temp_end=adv_end, steps=steps, max_sec=max_sec, dur=dur,
+        adv_temp_end=adv_end, spl=spl, steps=steps, max_sec=max_sec, dur=dur,
         auto_dur=auto_dur, no_dur=no_dur, seeds=seeds,
     )

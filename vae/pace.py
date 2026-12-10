@@ -51,24 +51,31 @@ def _mean(p):
 
 
 def _tilt(score, want):
-    """lambda with E[a] == want under softmax(score + lambda * a), by bisection."""
+    """Distribution with mean `want` under softmax(score + lambda * advance)."""
     idx = np.arange(score.size, dtype=np.float64)
+    if want == 0 or want == idx[-1]:
+        return (idx == want).astype(np.float64)
 
-    def mean(lam):
-        return _mean(_softmax(np.clip(score + lam * idx, -1e4, 1e4)))
+    base = _softmax(score)
+    current = _mean(base)
+    if current == want:
+        return base
 
-    lo, hi = -100.0, 100.0
-    if mean(lo) >= want:
-        return lo
-    if mean(hi) <= want:
-        return hi
+    def distribution(lam):
+        return _softmax(score + lam * idx)
+
+    lo, hi = (0.0, 1.0) if current < want else (-1.0, 0.0)
+    while _mean(distribution(hi)) < want:
+        hi *= 2
+    while _mean(distribution(lo)) > want:
+        lo *= 2
     for _ in range(50):
         mid = 0.5 * (lo + hi)
-        if mean(mid) < want:
+        if _mean(distribution(mid)) < want:
             lo = mid
         else:
             hi = mid
-    return 0.5 * (lo + hi)
+    return distribution(0.5 * (lo + hi))
 
 
 def _draw(p, generator):
@@ -203,7 +210,19 @@ class Pacer:
         score = x / self.temperature(progress)
         aim = self.mode in ("tilt", "auto") or (self.mode == "det" and target is not None)
         if aim:
-            score = score + _tilt(score, self.want(score, target)) * np.arange(x.size)
+            want = self.want(score, target)
+            if self.mode == "tilt" and target is not None:
+                base = _softmax(score)
+                if want > _mean(base):
+                    # A positive tilt can turn a negligible tail into a whole-line jump.
+                    # Keep the model's usual strides and enough room to meet the target.
+                    usual = int(np.searchsorted(np.cumsum(base), 0.99))
+                    limit = max(usual, int(np.ceil(want)) + 1)
+                    if limit < x.size - 1:
+                        p = np.zeros_like(score)
+                        p[:limit + 1] = _tilt(score[:limit + 1], want)
+                        return p
+            return _tilt(score, want)
         return _softmax(score)
 
     def sample(self, logits, progress=0.0, target=None, generator=None, intro=False):

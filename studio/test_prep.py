@@ -58,3 +58,22 @@ def test_without_guidance_the_fixed_pace_is_one():
     spec = ask(cfg="off")
     assert spec["adv_temp"] == pytest.approx(1.0)
     assert ask(cfg="off", adv_mode="ramp")["adv_temp_end"] == pytest.approx(0.9)
+
+
+def test_letter_time_defaults_to_the_model():
+    # None = self-calibrate (the take measures its own pace)
+    assert ask()["spl"] is None
+    assert ask(spl="")["spl"] is None
+    assert ask(spl="model")["spl"] is None
+    assert ask(spl="auto")["spl"] is None
+
+
+def test_letter_time_takes_seconds_per_letter():
+    assert ask(spl=0.16)["spl"] == pytest.approx(0.16)
+    assert ask(spl="0.4")["spl"] == pytest.approx(0.4)
+
+
+def test_letter_time_is_validated():
+    for bad in (0, 0.01, 3.0, "slow", "shelf"):
+        with pytest.raises(SpecError):
+            ask(spl=bad)

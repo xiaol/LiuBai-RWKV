@@ -23,7 +23,8 @@ const EXAMPLES = [
 
 const $ = (id) => document.getElementById(id);
 const form = $("form");
-const state = { songs: [], open: null, token: sessionStorage.getItem("studioToken") || "" };
+const state = { songs: [], open: null, shelfSpl: null,
+                token: sessionStorage.getItem("studioToken") || "" };
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -66,6 +67,9 @@ function toggleChip(chip) {
   saveForm();
 }
 
+// the modes that aim the cursor at a pace target (vae/pace.py)
+const AIMING = new Set(["tilt", "auto", "det"]);
+
 function saveForm() {
   const d = Object.fromEntries(new FormData(form));
   sessionStorage.setItem("studioForm", JSON.stringify(d));
@@ -83,7 +87,7 @@ function loadForm() {
 }
 
 function showSliders() {
-  for (const name of ["variations", "cfg", "adv_temp", "adv_temp_end"]) {
+  for (const name of ["variations", "cfg", "adv_temp", "adv_temp_end", "spl"]) {
     const input = el(name);
     if (!input || input.type !== "range") continue;
     const min = Number(input.min);
@@ -101,6 +105,12 @@ function showSliders() {
   $("adv_temp_end-out").textContent = String(Math.round(Number(el("adv_temp_end").value) * 10) / 10);
   // the second temperature only exists for Ramp
   $("pace-end").hidden = el("adv_mode").value !== "ramp";
+  // only the aiming modes have a pace target to set; the rest follow the logits
+  $("letter-time").hidden = !AIMING.has(el("adv_mode").value);
+  const spl = Number(el("spl").value);
+  $("spl-out").textContent = spl > 0 ? spl.toFixed(2) + " s" : "model";
+  el("spl").setAttribute("aria-valuetext", spl > 0 ? spl.toFixed(2) + " seconds per letter"
+    : (el("adv_mode").value === "tilt" ? "model pace measured over 38.4 seconds" : "model pace measured over 19.2 seconds"));
 }
 
 let audio = null;
@@ -295,6 +305,10 @@ async function poll() {
   let status;
   try { status = await api("/api/status"); }
   catch (e) { if (e.message !== "token") console.warn(e); return; }
+  if (status.shelf_spl !== state.shelfSpl) {
+    state.shelfSpl = status.shelf_spl;   // the shelf moves as songs land
+    showSliders();
+  }
   setBusy(status);
   const job = status.job;
   if (job && job.phase === "done" && job.song_id && seenJob !== job.id + job.phase) {
@@ -331,6 +345,7 @@ el("cfg").addEventListener("input", () => {
 el("variations").addEventListener("input", showSliders);
 el("adv_temp").addEventListener("input", showSliders);
 el("adv_temp_end").addEventListener("input", showSliders);
+el("spl").addEventListener("input", showSliders);
 el("adv_mode").addEventListener("change", () => { showSliders(); saveForm(); });
 form.addEventListener("submit", async (ev) => {
   ev.preventDefault();
@@ -347,6 +362,8 @@ form.addEventListener("submit", async (ev) => {
     adv_temp: Number(el("adv_temp").value),
   };
   if (el("adv_mode").value === "ramp") body.adv_temp_end = Number(el("adv_temp_end").value);
+  if (AIMING.has(el("adv_mode").value) && Number(el("spl").value) > 0)
+    body.spl = Number(el("spl").value);
   if (el("instrumental").checked) body.dur = Number(el("dur").value);
   try {
     stopAudio();

@@ -59,9 +59,37 @@ def test_tilt_extremes_stay_inside_the_support():
     assert np.all(np.isfinite(low)) and np.all(np.isfinite(high))
 
 
+@pytest.mark.parametrize("logits", [[0.0, 16.0], [16.0, 0.0]])
+@pytest.mark.parametrize("want", [0.0, 0.5, 1.0])
+def test_cold_tilt_can_overcome_a_confident_head(logits, want):
+    p = pace.Pacer("tilt", 0.1).probabilities(logits, target=want)
+    assert np.allclose(p, [1 - want, want], atol=1e-12, rtol=0)
+
+
+def test_tilt_does_not_promote_a_negligible_tail_to_a_line_skip():
+    logits = np.zeros(32)
+    logits[0] = 6
+    p = pace.Pacer("tilt", 0.3).probabilities(logits, target=2.0)
+    assert mean_of(p) == pytest.approx(2.0)
+    assert p[4:].sum() == 0
+
+
+def test_tilt_keeps_a_long_stride_supported_by_the_model():
+    logits = np.full(32, -100.0)
+    logits[[0, 8]] = [2, 0]
+    p = pace.Pacer("tilt", 1.0).probabilities(logits, target=2.0)
+    assert p[8] == pytest.approx(0.25)
+
+
 def test_tilt_without_target_is_const():
     a = pace.Pacer("tilt", 0.4).probabilities(L)
     b = pace.Pacer("const", 0.4).probabilities(L)
+    assert np.allclose(a, b)
+
+
+def test_tilt_without_target_keeps_fixed_distribution_at_cold_pace():
+    a = pace.Pacer("tilt", 0.1).probabilities([6.0, 0.0, 0.0, 0.0])
+    b = pace.Pacer("const", 0.1).probabilities([6.0, 0.0, 0.0, 0.0])
     assert np.allclose(a, b)
 
 

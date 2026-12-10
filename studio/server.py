@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
-from engine import Cancelled, Engine
+from engine import Cancelled, Engine, length_prior
 from paths import ROOT
 from prep import SpecError, prepare
 
@@ -44,6 +44,7 @@ class Hub:
         self.job = None
         self.queue = __import__("queue").Queue()
         self.engine = None
+        self._spl = (None, None)
         threading.Thread(target=self._worker, name="studio-gpu", daemon=True).start()
 
     def _worker(self):
@@ -108,8 +109,25 @@ class Hub:
             if self.job:
                 job = {k: self.job.get(k) for k in
                        ("id", "phase", "message", "block", "blocks", "error", "song_id")}
+            shelf_spl = self.shelf_spl()
             return dict(phase=self.phase, message=self.message, error=self.error,
-                        gpu=self.gpu, ckpt=self.ckpt.name, step=self.step, job=job)
+                        gpu=self.gpu, ckpt=self.ckpt.name, step=self.step, job=job,
+                        shelf_spl=round(shelf_spl, 3) if shelf_spl else None)
+
+    def shelf_spl(self):
+        """The shelf's median seconds per letter, recomputed when a song lands.
+
+        /api/status is polled every 0.8 s, so the walk over every meta.json is
+        cached against the shelf directory's mtime.
+        """
+        shelf = self.data / "songs"
+        try:
+            stamp = shelf.stat().st_mtime
+        except OSError:
+            return None
+        if self._spl[0] != stamp:
+            self._spl = (stamp, length_prior(self.data))
+        return self._spl[1]
 
     def submit(self, spec):
         with self.lock:
@@ -178,7 +196,7 @@ def brief(meta):
     for t in meta.get("takes") or []:
         takes.append({k: t.get(k) for k in ("file", "seed", "end", "dur", "score", "best")})
     keep = ("id", "created", "title", "style", "instrumental", "lang", "ckpt", "ckpt_step",
-            "cfg", "adv_temp", "adv_mode", "adv_temp_end")
+            "cfg", "adv_temp", "adv_mode", "adv_temp_end", "spl")
     return {**{k: meta.get(k) for k in keep}, "takes": takes}
 
 

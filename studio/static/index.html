@@ -89,6 +89,11 @@
             <span>Pace end <b id="adv_temp_end-out">0.9</b></span>
             <input type="range" name="adv_temp_end" min="0.1" max="2" step="0.1" value="0.9" aria-valuemin="0.1" aria-valuemax="2">
           </label>
+          <label class="slider" id="letter-time" hidden
+                 title="Seconds of audio per lyric letter for unstamped lyrics. At 0, Tilt measures 38.4 s after the cursor starts. Auto and Metronome measure 19.2 s. Set a number to choose the target yourself.">
+            <span>Letter time <b id="spl-out">model</b></span>
+            <input type="range" name="spl" min="0" max="0.6" step="0.01" value="0" aria-valuemin="0" aria-valuemax="0.6">
+          </label>
         </div>
         <p class="hint" id="hint">Section tags such as [Verse] and [Chorus] stay in the prompt. They are not sung.</p>
         <div class="actions">
