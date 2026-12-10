@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]; sys.path.insert(0, str(ROOT))
 from vae.model import VAE, LETTERS  # noqa: E402
 from vae.data import Crops, romanise, encode_text, collate  # noqa: E402
 from vae.train import edit  # noqa: E402
-from vae.cursor_lm import CursorLM, windows, cursor_arrays, PAD, NULL  # noqa: E402
+from vae.cursor_lm import CursorLM, windows, cursor_arrays, PAD, NULL, N_MARK  # noqa: E402
 from vae.gated_nar import GatedCursorLM  # noqa: E402
 from vae.align_letters import LetterAligner  # noqa: E402
 from vae.graph_step import GraphedVelocity  # noqa: E402
@@ -66,7 +66,8 @@ def main():
     gated = ta.get("head", "mlp") == "gated"
     if ta.get("arch") == "liubai_h":                                              # vae/train_liubai_h.py (3B, bf16 export)
         from vae.gated_rwkv7 import LiuBaiH
-        M = LiuBaiH(**(ta.get("tiny_cfg") or dict(lora=ta["lora"])), lattn=ta.get("lattn", False), iso=ta.get("iso", False), blk=ta["blk"])
+        M = LiuBaiH(**(ta.get("tiny_cfg") or dict(lora=ta["lora"])), lattn=ta.get("lattn", False), iso=ta.get("iso", False), blk=ta["blk"],
+                     n_mark=N_MARK if ta.get("marks") else 0, n_stanza=bool(ta.get("stanza")))
     else: M = (GatedCursorLM(latent=LAT, blk=ta["blk"], d=ta["d"], n=ta["n"], lora=ta["lora"], iso=ta.get("iso", False), lattn=ta.get("lattn", False)) if gated else
          CursorLM(blk=ta["blk"], d=ta["d"], n=ta["n"], mode=ta["mode"], head_d=ta["head_d"], head_n=ta["head_n"]))
     M.load_state_dict(sd.get("ema", sd["M"])); M = M.to(dev, torch.bfloat16 if ta.get("arch") == "liubai_h" else torch.float32).eval(); lat_m, lat_s = sd["lat_m"].to(dev), sd["lat_s"].to(dev)

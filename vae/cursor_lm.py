@@ -26,6 +26,9 @@ PAD, END, NULL = 0, N_CTC, N_CTC + 1                     # letter ids 1..N_CTC-1
 # lyric marks (vae/lyric_marks.py, user 2026-12-02: phrasing / breath in the cursor): ids after NULL, looked up in a separate
 # embedding (LiuBaiH n_mark) so checkpoints without them keep their letter table
 PAUSE, STOP, HOLD, BREAK, OPEN, CLOSE = range(N_CTC + 2, N_CTC + 8); N_MARK = 6
+# STANZA (user 2026-12-10: a blank line / stanza break should have its own token, not a second BREAK): own one-row table
+# (LiuBaiH n_stanza -> wz), so a checkpoint with the 6 mark rows keeps its wx shape
+STANZA = N_CTC + 8
 
 
 def cursor_arrays(starts, n_blocks, blk):
