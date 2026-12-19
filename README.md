@@ -123,6 +123,93 @@ venvs/yue2/bin/python tools/gen_song.py --ckpt out/liubai_song/s1/M_ema_s180000.
 Defaults: CFG 1.5, cursor temperature `--adv-temp 0.4`. Without CFG (`--cfg off`) use `--adv-temp 1`. `--seeds 8` generates eight seeds in one
 batch for about the cost of one and prints a ranking by cursor pace. `tools/grid_page.py` turns a run into a listening page.
 
+For a checkpoint with a matching `.null.pt` snapshot, `--cfg-null auto` uses the snapshot throughout.
+The experimental single-GPU option `--null-fade 25.6 41.6` starts with that snapshot and gradually transfers
+guidance to a request-only null over the indicated seconds. Both null states follow the generated audio from
+the beginning. Only the transition needs three flow evaluations per step instead of two, batched together.
+The CFG scale stays fixed. For a paired comparison, add `--seeds 961033,961033 --null-fade-pairs`.
+The first take keeps the snapshot throughout and the second uses the transition. `--cfg-null request`
+alone uses the request-only null from the start.
+
+For a transition between two points in the same no-text history, use `--snapshot-fade 16`
+or `--snapshot-fade 48`. The local 480k model starts on seed 480103 at block 96.
+The target is the same seed at block 16 (5.12 s) or 48 (15.36 s). At 60 s and every
+50 s thereafter, the sampler starts a fresh copy of that target. During each cycle
+it blends null velocity predictions with smoothstep, keeping CFG and the conditional
+state intact. At the boundary the updated target becomes the live null. Each next
+target hears the preceding audio block and all generated blocks in its cycle.
+Start times are rounded up to the next block (60.16, 110.08, 160.00, 210.24 s).
+The schedule uses absolute time so the rounding error does not accumulate.
+
+For lyrics, the blend follows the larger of elapsed cycle fraction and remaining lyric
+fraction consumed during that cycle. It therefore advances during pauses and finishes
+at the last cursor advance. No new cycle starts during the outro. For instrumentals
+the last cycle is shortened to end at the final complete block of `--dur`.
+Takes that end before the first transition stay on S96. Add `--snapshot-once` for
+the previous single fade in which both snapshots follow the song from the beginning.
+
+Use `--snapshot-fade 16 --snapshot-period 40 --snapshot-fade-seconds 5` for a
+5-second blend followed by a 35-second hold. The first three fades start at
+60, 100 and 140 seconds, rounded to audio blocks. The live null keeps following
+the audio during each hold. The period defaults to 50 seconds and the blend defaults
+to the full period. To reproduce the earlier 10-second fade every 50 seconds,
+use `--snapshot-fade 16 --snapshot-fade-seconds 10`. Use `--title` to condition on an instrumental title and omit
+`--style` to leave that field out of the prompt.
+
+For a paired run, add `--seeds 961033,961033 --null-fade-pairs`. The first take keeps S96.
+
+To refresh both branches, add `--main-snapshot 16` to the repeating fade. The sampler
+saves each take's own prompt-conditioned state after **16 seconds** of generated audio
+(50 blocks). The null target S16 refers to **16 blocks** of the no-text history.
+At each fade, fresh copies of both snapshots follow the current audio. The sampler
+blends each branch's velocity predictions before applying CFG. At the end of the
+fade both incoming states take over. The song clock and lyric cursor continue forward.
+
+For example, use these options to compare null-only (first take) with both branches
+(second take) at the same seed and CFG. Omit `--main-fade-pairs` and use a single
+`--seed 961033` for just the second configuration.
+
+```bash
+--instrumental --dur 600 --max-sec 600 --title "Midnight Train" \
+    --seeds 961033,961033 --cfg 1.2 --adv-temp 1 --cfg-null auto \
+    --snapshot-fade 16 --snapshot-period 40 --snapshot-fade-seconds 5 \
+    --main-snapshot 16 --main-fade-pairs
+```
+
+`main_snapshot_time` in each enabled take records the capture time rounded up to a block.
+`gen.json` records the target hash, each take's mode, cycle count and final handoff time.
+
+Add `--snapshot-reseed` to switch sampling seeds whenever a fresh snapshot starts.
+The first change happens at the start of the first blend. It applies to that block's
+noise and subsequent sampling, including later cursor draws. Each seed runs through
+the hold. The opening, snapshot contents, CFG and fade timing stay unchanged.
+The original seed already produces new noise on every block, so reseeding selects
+a different random continuation without guaranteeing more musical variation.
+`gen.json` records the random master seed in `args.snapshot_reseed` and each switch
+in the take's `snapshot_seeds` list. Supply `--snapshot-reseed MASTER` with the
+recorded integer and the same opening seed to replay the schedule.
+
+For a controlled comparison, replace `--main-fade-pairs` in the example above
+with `--snapshot-reseed --snapshot-reseed-pairs`. Both takes refresh both states.
+The first keeps its original random stream and the second switches at each fade.
+
+For a main-only comparison without CFG, use these options with the same prompt.
+
+```bash
+--cfg off --seeds 961033,961033 --adv-temp 1 --main-snapshot 16 \
+    --snapshot-period 40 --snapshot-fade-seconds 5 \
+    --snapshot-reseed 1564488325 --snapshot-reseed-pairs
+```
+
+This mode omits the null snapshots and all null predictions. Each fade blends
+the two conditional predictions, then continues with the incoming state. The
+metadata fields are `main_fade_cycles`, `main_fade_end` and `main_fade_mode`.
+
+`paper/experiments/frontier/zero480_earlier.py` exports the matching siblings
+`480103-s16.pt` and `480103-s48.pt` beside the resolved snapshot after verifying S96.
+The sampler and decoder currently allocate full-song buffers. Very long durations require
+streaming generation and decoding.
+
 The s1 checkpoints (10.3 GB bf16 EMA each) are not published yet.
 
 ## Credits

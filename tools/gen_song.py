@@ -12,8 +12,8 @@ lyrics : romanised letters (vae.data) per line, lines joined by a space = the tr
          --marks: vae/lyric_marks.song_ids, punctuation / bracket marks and BREAK between lines). With timestamps the
          cursor jumps to a line's first letter when its start time is reached and cannot enter the next line early
          (--ts-no-jump: no jump, nothing skipped; a stamp is only a "not before" and lines may start late).
-sampler: incremental (LiuBaiH.cache_init / step_hidden / step_velocity), Euler --steps on the conditional flow velocity
-         (default: no CFG, one row per song); --cfg X adds CFG against the null prompt + NULL cursor (two rows per song).
+sampler: incremental (LiuBaiH.cache_init / step_hidden / step_velocity), Euler or midpoint (--solver, --steps) on the conditional flow velocity
+         (default: Euler, 24 steps, CFG 1.5); --cfg off uses only the conditional velocity.
          Cursor advance sampled from the advance head.
          or --test FILE: a fixed song list (data/evaluation.json: id, shard, j), split over GPUs with --part i --parts n
          (one process per GPU, songs i, i+n, ...); --recon decodes those songs' true MSVAE latents instead (score ceiling).
@@ -26,6 +26,8 @@ speed  : step_velocity runs as a CUDA-graph replay from block 1 on (vae/graph_st
 usage  : venvs/yue2/bin/python tools/gen_song.py --ckpt out/liubai_song/s1/M_ema_s10000.pt --out out/gen/s1_10k --lyrics song.lrc
 """
 import argparse, json, re, sys, time
+import random
+import secrets
 from pathlib import Path
 import numpy as np, soundfile as sf, torch
 
@@ -37,13 +39,98 @@ from vae.align_words import SPACE  # noqa: E402
 from vae import lyric_marks as LM  # noqa: E402
 from vae.cursor_lm import N_MARK, N_CTC  # noqa: E402
 from vae import song_prompt as SP  # noqa: E402
+from vae.cfg_null import load_reference, inject_reference, load_earlier_reference, NullFade, SongFade, RepeatingNullFade  # noqa: E402
 from vae.graph_step import GraphedVelocity  # noqa: E402
 
 RATE, BLK = 25.0, 8
+SNAPSHOT_START = 60.
 LRC = re.compile(r"\[(\d+):(\d+)(?:[.:](\d+))?\]")
 
 
 LRC_ID = re.compile(r"^\[(ti|ar|al|au|by|re|ve|length|offset|la|lang)\s*:.*\]$", re.I)
+
+
+def sample_flow_block(x, times, solver, model, graph, window, advance, cache, previous, two, guide, null_mix=None, main_mix=None):
+    """Integrate one latent block with its lyric and recurrent conditioning fixed."""
+    rows = x.shape[0]
+    guided = guide is not None
+    if null_mix is not None and not guided:
+        raise ValueError("A null transition requires CFG")
+    batch = rows * (1 + int(guided) + int(null_mix is not None) + int(main_mix is not None))
+
+    def velocity(state, time):
+        inputs = two(state)
+        t = time.expand(batch)
+        if graph is None:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                v = model.step_velocity(inputs, t, window, advance, cache, previous).float()
+        else:
+            v = graph(inputs, t)
+        if null_mix is not None:
+            # Live main, live null, optional incoming main, incoming null.
+            main = v[:rows] if main_mix is None else torch.lerp(v[:rows], v[2*rows:3*rows], main_mix)
+            null = torch.lerp(v[rows:2*rows], v[-rows:], null_mix)
+            return null + guide * (main - null)
+        if guided:
+            return v[rows:] + guide * (v[:rows] - v[rows:])
+        if main_mix is not None:
+            return torch.lerp(v[:rows], v[rows:], main_mix)
+        return v
+
+    for j in range(len(times) - 1):
+        t = times[j]
+        dt = times[j + 1] - t
+        v = velocity(x, t)
+        if solver == "midpoint":
+            half = dt * 0.5
+            v = velocity(x + half * v, t + half)
+        x = x + dt * v
+    return x
+
+
+def snapshot_fade(model, device, songs, ckpt, reference, blocks, pairs=False, repeat=True, fade_seconds=50., period=50.,
+                  main_seconds=None, main_pairs=False):
+    """Blend toward an earlier state, either periodically or once per song."""
+    if blocks is None and (main_seconds is None or not repeat):
+        raise ValueError("Main-only fades require a repeating main snapshot")
+    if blocks is not None and not reference:
+        raise ValueError("Snapshot fade needs a matching opening snapshot")
+    target = load_earlier_reference(ckpt, reference, blocks) if blocks is not None else None
+    schedule = SongFade(songs, start=SNAPSHOT_START, block_seconds=BLK / RATE, pairs=pairs)
+    if repeat:
+        fade = RepeatingNullFade(model, device, target, schedule, fade_seconds=fade_seconds, period=period,
+                                 main_seconds=main_seconds, main_pairs=main_pairs)
+        info = dict(start=schedule.start, repeat_seconds=fade.period, fade_seconds=fade.fade_seconds,
+                    target=target["info"] if target else None)
+        if fade.main_block is not None:
+            info.update(main_snapshot_block=fade.main_block, main_pairs=main_pairs)
+        return fade, info
+    fade = NullFade(model, device, [None]*len(songs), schedule.start, None,
+                    pairs=pairs, target=target, schedule=schedule)
+    return fade, dict(start=schedule.start, target=target["info"])
+
+
+def sample_fade_block(x, ts, solver, model, graph, cache, prev, window, advance,
+                      nullw, nulla, guide, fade, mix, use_graph):
+    """Batch live and incoming predictions in one flow call."""
+    rows = len(x)
+    flow_cache = fade.join(cache, graph.cache if graph is not None else None)
+    with_main = fade.main_block is not None
+    window = torch.cat([window, window if with_main else nullw])
+    advance = torch.cat([advance, advance if with_main else nulla])
+    copies = fade.flow_copies
+    expand = lambda value: torch.cat([value] * copies)
+    prev = torch.cat([prev, prev if with_main else prev[:rows]])
+    if use_graph:
+        if graph is None:
+            graph = GraphedVelocity(model, flow_cache, expand(x), ts[0].expand(copies * rows).contiguous(),
+                                    window, advance, prev, own_cache=True)
+        else:
+            graph.load(flow_cache, window, advance, prev)
+    result = sample_flow_block(x, ts, solver, model, graph if use_graph else None, window, advance,
+                               flow_cache, prev, expand, guide, None if fade.main_only else mix,
+                               mix * fade.main_mask if with_main else None)
+    return result, graph
 
 
 def read_lyrics(path, with_marks=False):
@@ -179,6 +266,31 @@ def parse_seeds(txt):
     return out or None
 
 
+class SnapshotReseeder:
+    """Change each enabled take's sampling stream once per actual snapshot refresh."""
+    def __init__(self, songs, generators, master, pairs=False):
+        self.streams = []
+        for r, (song, gen) in enumerate(zip(songs, generators, strict=True)):
+            if pairs and r % 2 == 0:
+                continue
+            # Use an independent RNG so generating the schedule consumes no audio draws.
+            rng = random.Random(f"{master}:{gen.initial_seed()}")
+            song["snapshot_seeds"] = []
+            self.streams.append((song, gen, rng, {gen.initial_seed()}))
+
+    def update(self, block):
+        for song, gen, rng, used in self.streams:
+            log = song["snapshot_seeds"]
+            if len(log) == song.get("main_fade_cycles", song.get("null_fade_cycles")):
+                continue
+            seed = rng.getrandbits(32)
+            while seed in used:
+                seed = rng.getrandbits(32)
+            used.add(seed)
+            gen.manual_seed(seed)
+            log.append(dict(block=block, seconds=block * BLK / RATE, seed=seed))
+
+
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("--ckpt", default=""); ap.add_argument("--out", required=True)
     ap.add_argument("--lyrics", default=""); ap.add_argument("--title", default=""); ap.add_argument("--artist", default="")
@@ -208,6 +320,29 @@ def main():
                     "2026-12-08, gen/wsb_zh0_grid: no stall-then-rush rows at cfg 1.5 / 3 vs 3 of 8 without CFG). Any value, 1 "
                     "included, runs cond + null rows; --cfg off = the conditional velocity only (no null-prompt rows, the default "
                     "before 2026-12-08). With --seeds a comma list sets one scale per row: --seeds 0,0 --cfg 1,3 holds the seed")
+    ap.add_argument("--cfg-null", choices=("auto", "request"),
+                    help="auto loads a matching <checkpoint>.null.pt when present, request uses the training null prompt")
+    ap.add_argument("--null-fade", type=float, nargs=2, metavar=("START", "END"),
+                    help="Experimental. Crossfade from snapshot to request-only CFG over these seconds, keeping the same audio history.")
+    ap.add_argument("--snapshot-fade", type=int, choices=(16, 48), nargs="?", const=16,
+                    help="From 60 s, periodically fade toward the same earlier snapshot (default S16).")
+    ap.add_argument("--snapshot-period", type=float, metavar="SECONDS",
+                    help="Interval from one snapshot fade start to the next (default 50 seconds).")
+    ap.add_argument("--main-snapshot", type=float, metavar="SECONDS",
+                    help="Fade the main branch toward its own state saved at this time. With --cfg off omit --snapshot-fade.")
+    ap.add_argument("--main-fade-pairs", action="store_true",
+                    help="With repeated seeds, fade the null in both takes and the main only in the second.")
+    ap.add_argument("--snapshot-reseed", nargs="?", type=int, const=secrets.randbits(32), metavar="MASTER",
+                    help="Switch sampling seeds at each snapshot fade start. Supply a master seed to replay the schedule.")
+    ap.add_argument("--snapshot-reseed-pairs", action="store_true",
+                    help="With repeated seeds and --snapshot-reseed, reseed only the second take of each pair.")
+    ap.add_argument("--snapshot-fade-seconds", type=float,
+                    help="Blend duration in seconds (defaults to the full repeat interval).")
+    ap.add_argument("--snapshot-once", action="store_true",
+                    help="With --snapshot-fade, use the original single transition to the end.")
+    ap.add_argument("--null-fade-pairs", action="store_true",
+                    help="With either fade and repeated seed pairs, keep the first of each pair on the original snapshot.")
+    ap.add_argument("--solver", choices=("euler", "midpoint"), default="euler")
     ap.add_argument("--steps", type=int, default=24)
     ap.add_argument("--adv-temp", type=str, default="0.4", help="temperature of the cursor advance sample (default 0.4: WSB "
                     "prompt 0 grid 2026-12-08, 8 seeds x 0.1..1.6 at cfg 1.5 / 3: 0.1-1.0 stay clean, 1.3+ rush lines; lower T = "
@@ -242,6 +377,34 @@ def main():
     ap.add_argument("--decode-latents", action="store_true", help="only decode the <out>/*.lat.npy of an earlier run to .flac")
     args = ap.parse_args(); dev = "cuda"
     if str(args.cfg).strip().lower() in ("off", "none", ""): args.cfg = None
+    if args.null_fade and (not args.cfg or args.cfg_null == "request" or args.devices or
+                           not 0 <= args.null_fade[0] < args.null_fade[1] < float("inf")):
+        ap.error("--null-fade needs CFG, an automatic snapshot on one GPU and 0 <= START < END")
+    period = args.snapshot_period if args.snapshot_period is not None else 50.
+    blend = args.snapshot_fade_seconds if args.snapshot_fade_seconds is not None else period
+    main_only = args.cfg is None and args.main_snapshot is not None
+    repeated = (args.snapshot_fade or main_only) and not args.snapshot_once
+    if main_only and (args.devices or args.main_fade_pairs):
+        ap.error("Main-only snapshot fades require one GPU and no --main-fade-pairs")
+    if args.snapshot_period is not None or args.snapshot_fade_seconds is not None:
+        if not repeated or not BLK / RATE <= blend <= period < float("inf"):
+            ap.error("Use a repeated snapshot fade with 0.32 <= fade seconds <= period")
+    if args.snapshot_once and not args.snapshot_fade:
+        ap.error("--snapshot-once needs --snapshot-fade")
+    last_capture = (int(np.ceil(SNAPSHOT_START * RATE / BLK)) - 1) * BLK / RATE
+    if args.main_snapshot is not None and (not repeated or
+                                          not BLK / RATE <= args.main_snapshot <= last_capture):
+        ap.error(f"--main-snapshot requires --cfg off or repeated --snapshot-fade and a capture time from {BLK/RATE:g} to {last_capture:g} s")
+    if args.main_fade_pairs and (args.main_snapshot is None or args.null_fade_pairs):
+        ap.error("--main-fade-pairs needs --main-snapshot and cannot be combined with --null-fade-pairs")
+    if args.snapshot_reseed is not None and not repeated:
+        ap.error("--snapshot-reseed requires a repeated snapshot fade")
+    if args.snapshot_reseed_pairs and (args.snapshot_reseed is None or args.null_fade_pairs or args.main_fade_pairs):
+        ap.error("--snapshot-reseed-pairs needs --snapshot-reseed and no other fade pair option")
+    if args.snapshot_fade and (args.null_fade or not args.cfg or args.cfg_null == "request" or args.devices):
+        ap.error("--snapshot-fade needs CFG and a snapshot on one GPU, without --null-fade")
+    if args.null_fade_pairs and not (args.null_fade or args.snapshot_fade):
+        ap.error("--null-fade-pairs needs --null-fade or --snapshot-fade")
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
     torch.set_grad_enabled(False)
     if args.decode_latents:                                                 # fade the songs an --auto-dur run stopped
@@ -272,8 +435,13 @@ def main():
         songs = [dict(meta=meta, lines=lines, plines=plines, marks=lmarks, t1=[None] * len(lines), dur=dur, stanza=lstanza,
                       name=re.sub(r"\W+", "_", args.title or "song").strip("_")[:40] or "song")]
     seeds = parse_seeds(args.seeds)
+    paired = args.null_fade_pairs or args.main_fade_pairs or args.snapshot_reseed_pairs
+    if paired and (not seeds or seeds[::2] != seeds[1::2] or args.parts != 1):
+        ap.error("Fade pairs need consecutive equal seed pairs in one batch")
     cfgs = [float(x) for x in str(args.cfg).replace(" ", "").split(",")] if args.cfg is not None else []
     temps = [float(x) for x in str(args.adv_temp).replace(" ", "").split(",")]
+    if paired and any(len(v) > 1 and v[::2] != v[1::2] for v in (cfgs, temps)):
+        ap.error("Fade pairs need equal CFG and advance temperature within each pair")
     if len(temps) > 1 and not seeds: ap.error("--adv-temp: a list needs --seeds (one temperature per row)")
     if seeds:
         if len(songs) != 1:
@@ -315,8 +483,24 @@ def main():
     vocab = M.emb.num_embeddings
     R = len(songs); NB = max(s["NB"] for s in songs); D = M.D; W = M.wb + M.wf
     gen = torch.Generator(device=dev).manual_seed(args.seed)
-    gens = [torch.Generator(device=dev).manual_seed(int(s.get("seed", args.seed))) for s in songs] if seeds else None; ts = torch.linspace(0, 1, args.steps + 1, device=dev)
+    gens = [torch.Generator(device=dev).manual_seed(int(s["seed"])) for s in songs] if seeds else None
+    reseeder = None
+    if args.snapshot_reseed is not None:
+        if gens is None:
+            gens = [torch.Generator(device=dev).manual_seed(args.seed + s["k"]) for s in songs]
+            for s, g in zip(songs, gens):
+                s["seed"] = g.initial_seed()
+        reseeder = SnapshotReseeder(songs, gens, args.snapshot_reseed, args.snapshot_reseed_pairs)
+        print(f"Snapshot reseed master: {args.snapshot_reseed}", flush=True)
+    ts = torch.linspace(0, 1, args.steps + 1, device=dev)
     usecfg = args.cfg is not None                                        # None: conditional velocity only, no null rows
+    reference = load_reference(args.ckpt, step, args.cfg_null) if usecfg else None
+    if args.null_fade and not reference:
+        ap.error("--null-fade needs a matching checkpoint.null.pt")
+    args.cfg_null = ("snapshot" if reference else "request") if usecfg else "off"
+    if reference:
+        args.cfg_null_info = reference["info"]
+        print("CFG null reference", args.cfg_null_info, flush=True)
     gvec = cfgs
     if len(gvec) > 1 and len(gvec) != R: ap.error(f"--cfg has {len(gvec)} scales for {R} rows (it must match --seeds)")
     guide = torch.tensor(gvec, device=dev)[:, None] if len(gvec) > 1 else (gvec[0] if gvec else 0.0)
@@ -335,8 +519,22 @@ def main():
         for p in pids:                                                   # each song takes its own row of the shared prompt pass
             k = key(p); i = seen.get(k, 0); seen[k] = i + 1
             caches.append(base[k] if count[k] == 1 else [{kk: v[i:i + 1] for kk, v in cl.items()} for cl in base[k]])
-        reqs = [s.get("request") or args.request for s in songs]               # CFG null = the song's own request (as in training)
-        nulls = {q: M.cache_init(1, dev, torch.tensor([SP.encode(SP.null_prompt(q))], device=dev) % vocab) for q in dict.fromkeys(reqs)} if usecfg else {}
+        reqs = [s.get("request") or args.request for s in songs]
+        fade = None
+        if args.snapshot_fade or main_only:
+            fade, args.snapshot_fade_info = snapshot_fade(M, dev, songs, args.ckpt, reference,
+                                                         args.snapshot_fade, args.null_fade_pairs, repeat=not args.snapshot_once,
+                                                         fade_seconds=blend, period=period,
+                                                         main_seconds=args.main_snapshot, main_pairs=args.main_fade_pairs)
+        elif args.null_fade:
+            request_ids = [SP.encode(SP.null_prompt(q)) for q in reqs]
+            fade = NullFade(M, dev, request_ids, *args.null_fade, pairs=args.null_fade_pairs)
+        if reference:
+            # Empty rows until the first audio step. The snapshot already includes BOS.
+            reqs = [None] * R
+            nulls = {None: M.cache_init(1, dev)}
+        else:
+            nulls = {q: M.cache_init(1, dev, torch.tensor([SP.encode(SP.null_prompt(q))], device=dev) % vocab) for q in dict.fromkeys(reqs)} if usecfg else {}
         nullc = [nulls[q] for q in reqs] if usecfg else []
         cache = [{k: torch.cat([c[l][k] for c in caches] + [n[l][k] for n in nullc]) for k in caches[0][l]} for l in range(len(caches[0]))]
     print(f"prompts cached ({time.time() - t0:.0f}s), generating {NB} blocks x {args.steps} steps, cfg {args.cfg if usecfg else 'off'}", flush=True)
@@ -361,6 +559,8 @@ def main():
         WW = torch.cat([Wc, nullw]) if usecfg else Wc; zprev = None if i == 0 else two(z[:, i - 1])
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
             h = M.step_hidden(zprev, WW, cache); lg = M.adv(h[:R]).float()
+            if i == 0:
+                inject_reference(cache, R, reference)
         a = (torch.cat([torch.multinomial(torch.softmax(lg[r] / songs[r].get("temp", temps[0]), -1)[None], 1, generator=g)
                         for r, g in enumerate(gens)])[:, 0].cpu().numpy() if gens is not None else
              torch.multinomial(torch.softmax(lg / temps[0], -1), 1, generator=gen)[:, 0].cpu().numpy())
@@ -371,18 +571,26 @@ def main():
                 if nxt: lim = min(lim, max(0, min(nxt) - (0 if marks else 1) - cs[r]))   # marks: may pass the BREAK and wait on it
             a[r] = max(0, min(int(a[r]), lim))
         A = torch.from_numpy(np.minimum(a, M.max_adv - 1)).to(dev); AA = torch.cat([A, nulla]) if usecfg else A
+        graph = not args.no_graph and zprev is not None                       # block 0 has no previous block: eager
+        mix = None
+        if fade is not None and not fade.done:
+            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                mix = fade.step(M, cache, tb, zprev, nullw, block=i, cursor=cs, advance=a, main_window=Wc)
+            if reseeder is not None:
+                reseeder.update(i)
+            # Graph shapes change only at the start and end of the transition.
+            if G is not None and G.R != (RR if mix is None else fade.flow_copies * R): G = None
         x = (torch.stack([torch.randn(D, device=dev, generator=g) for g in gens]) if gens is not None
              else torch.randn(R, D, device=dev, generator=gen))
-        graph = not args.no_graph and zprev is not None                       # block 0 has no previous block: eager
-        if graph:
-            if G is None: G = GraphedVelocity(M, cache, two(x), ts[0].expand(RR).contiguous(), WW, AA, zprev)
-            else: G.load(cache, WW, AA, zprev)
-        for j in range(args.steps):
-            if graph: v = G(two(x), ts[j].expand(RR))
-            else:
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    v = M.step_velocity(two(x), ts[j].expand(RR), WW, AA, cache, zprev).float()
-            x = x + (ts[j + 1] - ts[j]) * ((v[R:] + guide * (v[:R] - v[R:])) if usecfg else v)
+        if mix is None:
+            if graph:
+                if G is None: G = GraphedVelocity(M, cache, two(x), ts[0].expand(RR).contiguous(), WW, AA, zprev)
+                else: G.load(cache, WW, AA, zprev)
+            x = sample_flow_block(x, ts, args.solver, M, G if graph else None, WW, AA,
+                                  cache, zprev, two, guide if usecfg else None)
+        else:
+            x, G = sample_fade_block(x, ts, args.solver, M, G, cache, zprev, WW, AA,
+                                     nullw, nulla, guide if usecfg else None, fade, mix, graph)
         z[:, i] = x; cs += a; adv += a
         if slog is not None:
             for l, cl in enumerate(cache):
@@ -398,14 +606,14 @@ def main():
             if i + 1 >= max(s["NB"] for s in songs): break
     for s in songs:
         if "auto" in s: s["dur"] = round(s["NB"] * BLK / RATE, 2); s["fade"] = args.fade
-    del M, cache, G; torch.cuda.empty_cache()
+    del M, cache, G; del fade; torch.cuda.empty_cache()
     if slog is not None:
         for s in songs: s["slog"] = slog[:s["NB"]]
     for r, s in enumerate(songs):
         s["adv"] = int(adv[r]); s["letters"] = len(s["ids"]); s["end_pos"] = int(cs[r]); s["skipped"] = int(sum(jump[r]))
         s["sung"] = cursor_lines(s, traj[r, :s["NB"]], jump[r])
     write_songs(songs, [z[r, :s["NB"]].reshape(1, -1, 64) * lat_s + lat_m for r, s in enumerate(songs)], out, tag, args, step, t0)
-    if seeds: report_seeds(songs, out)
+    if seeds and reseeder is None: report_seeds(songs, out)
     if len(songs) > 1: print(f"peak torch GPU memory {torch.cuda.max_memory_allocated() / 2 ** 30:.1f} GiB for {len(songs)} rows", flush=True)
 
 
@@ -456,7 +664,9 @@ def report_seeds(songs, out):
 def write_songs(songs, zs, out, tag, args, step, t0):
     """latents (<stem>.lat.npy, MSVAE scale) + prompt + gen json first, then decode: a decoder failure keeps the generation
     (re-decode with --decode-latents)"""
-    keep = ("k", "name", "file", "dur", "auto", "timed", "letters", "adv", "end_pos", "skipped", "sung", "prompt", "wsb", "fade", "seed", "cfg", "temp")
+    keep = ("k", "name", "file", "dur", "auto", "timed", "letters", "adv", "end_pos", "skipped", "sung", "prompt", "wsb", "fade", "seed", "cfg", "temp",
+            "null_fade_mode", "null_fade_end", "null_fade_cycles", "main_snapshot_time", "snapshot_seeds",
+            "main_fade_mode", "main_fade_end", "main_fade_cycles")
     for s, zz in zip(songs, zs):
         stem = f"{s['k']:03d}_{s['name']}"; s["file"] = stem + ".flac"
         np.save(out / f"{stem}.lat.npy", zz[0].float().cpu().numpy()); (out / f"{stem}.txt").write_text(s["prompt"], encoding="utf-8")

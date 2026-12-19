@@ -361,6 +361,7 @@ form.addEventListener("submit", async (ev) => {
     adv_mode: el("adv_mode").value,
     adv_temp: Number(el("adv_temp").value),
   };
+  if (el("snapshot_fade").value) body.snapshot_fade = Number(el("snapshot_fade").value);
   if (el("adv_mode").value === "ramp") body.adv_temp_end = Number(el("adv_temp_end").value);
   if (AIMING.has(el("adv_mode").value) && Number(el("spl").value) > 0)
     body.spl = Number(el("spl").value);

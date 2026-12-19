@@ -77,3 +77,13 @@ def test_letter_time_is_validated():
     for bad in (0, 0.01, 3.0, "slow", "shelf"):
         with pytest.raises(SpecError):
             ask(spl=bad)
+
+
+def test_snapshot_fade_modes():
+    assert ask()["snapshot_fade"] is None
+    assert ask(snapshot_fade=16)["snapshot_fade"] == 16
+    assert ask(snapshot_fade=48, instrumental=True, dur=120)["snapshot_fade"] == 48
+    for bad in (dict(snapshot_fade=96), dict(snapshot_fade=16, cfg="off"),
+                dict(snapshot_fade=16, audio="AQID")):
+        with pytest.raises(SpecError):
+            ask(**bad)

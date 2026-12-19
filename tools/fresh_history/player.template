@@ -1,0 +1,99 @@
+<!doctype html><html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Neon Circuit · Fresh state</title>
+<style>
+:root{color-scheme:dark;--bg:#10151d;--accent:#79e3c5;--muted:#b1bfcd;--gold:#ffcb87;--edge:#354356}
+*{box-sizing:border-box}body{margin:auto;padding:42px 22px;max-width:960px;font:16px/1.5 system-ui;color:#f2f3f9;background:var(--bg)}
+h1,h2,p{margin:0}h1{font:clamp(32px,5vw,56px)/1.25 Georgia,serif;letter-spacing:-.035em;margin:6px 0}h2{font-size:19px;font-weight:600;margin-bottom:8px}
+p,small,a{color:var(--muted)}.tag{font:12px monospace;letter-spacing:2px;color:var(--accent)}section,details{background:#192330;border-radius:16px;border:1px solid #263544;padding:20px;margin-top:20px}
+button,select{font:inherit;color:inherit;background:#202d3e;padding:8px 14px;border-radius:9px;border:1px solid #405066;cursor:pointer}button:hover,select:hover{background:#2d3c51}button[aria-pressed=true]{color:var(--accent);border-color:var(--accent);background:#1a3939}
+small{display:block;font-size:14px}.bar{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}.space{margin-top:16px}.modes button{font-weight:600;text-align:left}.modes small{font-weight:400;font-size:13px;margin-top:3px}#off{width:100%;margin-top:12px;text-align:left}.row{display:flex;align-items:center;gap:10px;margin-top:10px}.row span{width:100px;font-size:14px}.row button{flex:1}audio{width:100%;height:40px;margin:14px 0 6px}#now{color:var(--accent);font:14px monospace}a{font-size:14px;text-underline-offset:4px}canvas{width:100%;height:142px;cursor:pointer}#cues{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}#cues button{font-size:14px;padding:6px}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;font-size:14px}td,th{text-align:right;border-bottom:1px solid var(--edge);padding:8px 5px}th{font-weight:500;color:var(--muted)}th:first-child,td:first-child{text-align:left}.selected{color:var(--accent)}.scroll{overflow:auto}pre{font:14px/1.5 monospace;white-space:pre-wrap;overflow-wrap:anywhere;background:#101820;padding:12px;border-radius:8px}summary{cursor:pointer}.accent{color:var(--accent)}.gold{color:var(--gold)}
+@media(max-width:610px){body{padding:22px 10px}section,details{padding:12px}button,select{font-size:14px;padding:8px}.row{gap:5px}.row span{width:64px}#cues{grid-template-columns:repeat(2,1fr)}td,th,small{font-size:12px}.row button{padding:8px 3px}pre{font-size:12px}}
+.modes button{padding:10px;font-size:15px;min-width:0}#guide{min-height:48px}@media(max-width:610px){.grid{grid-template-columns:1fr 1fr}.modes button{font-size:13px;padding:8px}} </style></head><body>
+<div class="tag">LIUBAI-H &nbsp; / &nbsp; 480K &nbsp; / &nbsp; FRESH STATE</div>
+<h1>Waltz in D → Neon Circuit</h1>
+<p>How much of the waltz should a new state hear? · Switch at 1:00.16</p>
+<section><div class="bar"><h2>Compare takes</h2><label>Seed &nbsp;<select id="seed"></select></label></div>
+<div class="grid space modes" id="modes"></div>
+<button id="bridge" class="space">8 · Fresh + 2.56 s audio crossfade</button><p class="space" id="guide"></p>
+<small class="space">Keys 0–8 switch takes at the current time. Try 0 for a fresh start and 7 for the original waltz. Start at low volume. Levels can vary across takes.</small>
+<audio id="audio" controls preload="metadata"></audio>
+<div class="bar"><div id="now"></div><a id="dl" download>Save FLAC</a></div>
+<canvas id="plot" aria-label="Audio levels and swap point"></canvas>
+<div id="cues"></div>
+<small class="space"><span class="accent">Audio level</span> &nbsp; / &nbsp; <span class="gold">Switch at 1:00.16</span> &nbsp; / &nbsp; Gray shows the fresh start. The graph uses the original levels. Click the graph to seek.</small>
+</section>
+<section><div class="bar"><h2>Transition and direction</h2><label>Show &nbsp;<select id="view"><option>Selected seed</option><option>Four seeds</option></select></label></div>
+<p id="result" class="space">Option 8 blends playback only. From 1:02.72 onward it is identical to the fresh take.</p>
+<div class="scroll space"><table><thead><tr><th>History</th><th id="jump">Level change</th><th>Fresh</th><th>Waltz</th><th id="other">Quiet</th></tr></thead><tbody id="rows"></tbody></table></div>
+<small class="space">Level change compares one second on each side of the cue. Fresh and Waltz show similarity to those two reference takes from 1:10 to 2:00. Higher means closer in sound. Quiet counts seconds below −45 dBFS after 1:01.</small>
+<small class="space">The four-seed view shows medians and counts how often the replay is closer to the fresh start. Musical quality, genre and tempo require separate checks.</small></section>
+<details><summary>Prompts and method</summary>
+<pre id="prompts"></pre><p>Every file uses the same waltz opening. At 1:00.16 a new RWKV state reads the complete Neon Circuit prompt. It hears the last 0–13 blocks of waltz latents before generating its first new block. The waltz control keeps the original prompt and full history. The same noise sequence drives all eight takes for a seed.</p>
+<p class="space">Each 320 ms block holds eight continuous MSVAE frames. The model uses 24 Euler steps, CFG off and no hidden activation edits. Only option 8 mixes audio, using an equal-power crossfade from the waltz continuation into the fresh take. Acoustic similarity is the mean cosine of MuQ layer 6 features in five corresponding 10-second windows for the same seed.</p></details>
+<script>
+const data=__DATA__,el=id=>document.getElementById(id),a=el('audio'),cv=el('plot'),ctx=cv.getContext('2d')
+const labels=['Fresh','0.32 s','0.64 s','0.96 s','1.92 s','3.20 s','4.16 s','Waltz'],buttons=[]
+const short=data.blocks.map(n=>n===null?'Original state':n===0?'No replay':n+' block'+(n>1?'s':''))
+const notes=data.blocks.map(n=>n===null?'Continue the original waltz without changing prompts.':n===0?'Start Neon Circuit without replaying any of the waltz.':'Start Neon Circuit after replaying the last '+(n*.32).toFixed(2)+' seconds of the waltz.')
+const fmt=t=>Math.floor(t/60)+':'+String(Math.floor(t%60)).padStart(2,'0')
+const signed=n=>(n>0?'+':'')+n.toFixed(1)
+let seed=0,k=0
+data.seeds.forEach((s,i)=>el('seed').add(new Option(String(s),i)))
+for(let j=0;j<=7;j++){
+ const b=document.createElement('button')
+ b.innerHTML=j+' · '+labels[j]+'<small>'+short[j]+'</small>'
+ el('modes').append(b);buttons.push(b)
+}
+buttons.push(el('bridge'));labels.push('Crossfade')
+notes.push('Start with zero history. Blend the outgoing waltz into the fresh take from 1:00.16 to 1:02.72. Median absolute level change at the cue was '+data.summary.bridgeJump.toFixed(1)+' dB.')
+function trackFor(i){return i===8?data.bridges[seed]:data.files[seed][i]}
+el('prompts').textContent=data.prompts.map(p=>p.split('\n').slice(1,-2).join('\n')).join('\n\n')
+function render(){
+ const t=a.currentTime||0,w=cv.clientWidth,h=cv.clientHeight,r=devicePixelRatio
+ cv.width=w*r;cv.height=h*r;ctx.scale(r,r)
+ const X=s=>30+(w-52)*s/120,Y=v=>8+(h-32)*Math.min(1,Math.max(0,-v/72))
+ ctx.font='11px monospace'
+ for(let v of [-15,-30,-45,-60]){ctx.fillStyle='#b2c1d4';ctx.fillText(v,1,Y(v)+4);ctx.fillStyle='#ffffff1c';ctx.fillRect(30,Y(v),w-52,1)}
+ for(let s=0;s<=120;s+=30){ctx.fillStyle='#b2c1d4';ctx.fillText(fmt(s),X(s)-13,h-4)}
+ for(let i of [0,k]){
+ ctx.strokeStyle=i===k?'#79e3c5':'#758092';ctx.beginPath();trackFor(i).levels.forEach((v,j)=>ctx.lineTo(X((j+.5)/10),Y(v)));ctx.stroke()}
+ ctx.strokeStyle='#ffcb87';ctx.beginPath()
+ ctx.moveTo(X(60.16),6);ctx.lineTo(X(60.16),h-22)
+ ctx.stroke();ctx.fillStyle='white';ctx.fillRect(X(t),6,2,h-27)
+ el('now').textContent=labels[k]+'  ·  '+fmt(t)+' / 2:00'
+}
+function play(){a.play().catch(e=>{if(e.name!=='AbortError')el('now').textContent=e.message})}
+function select(i){
+ const t=a.currentTime,go=!a.paused
+ k=i;seed=el('seed').selectedIndex
+ const track=trackFor(k)
+ if(a.getAttribute('src')!==track.file){a.src=track.file;a.currentTime=t;if(go)play()}
+ el('dl').href=track.file;el('guide').textContent=notes[k]
+ table()
+ render()
+}
+function table(){
+ const all=el('view').selectedIndex===1,summary=data.summary
+ el('jump').textContent=all?'Absolute change':'Level change'
+ el('other').textContent=all?'Closer to fresh':'Quiet'
+ el('rows').replaceChildren()
+ buttons.forEach((b,j)=>{
+ b.setAttribute('aria-pressed',k===j)
+ if(j===8)return
+ const row=el('rows').insertRow();if(j===k)row.className='selected'
+ const tr=data.files[seed][j]
+ const cells=all?[labels[j],summary.absJump[j].toFixed(1)+' dB',summary.fresh[j].toFixed(3),summary.old[j].toFixed(3),j===0||j===7?'—':summary.wins[j]+'/4']:[labels[j],signed(tr.jump)+' dB',tr.fresh.toFixed(3),tr.old.toFixed(3),tr.quiet+' s']
+ for(let v of cells)row.insertCell().textContent=v
+ })
+}
+el('view').onchange=table
+buttons.forEach((b,j)=>b.onclick=()=>select(j))
+el('seed').onchange=()=>select(k)
+for(let [label,t] of [['Before · 0:55',55],['After · 1:10',70],['Later · 1:40',100],['End · 1:50',110.08]]){
+ let b=document.createElement('button');b.textContent=label;b.onclick=()=>{a.currentTime=t;play()};el('cues').append(b)
+}
+document.onkeydown=e=>{if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&e.target.tagName!=='SELECT'&&/^[0-8]$/.test(e.key))select(Number(e.key))}
+cv.onclick=e=>a.currentTime=Math.max(0,Math.min(120,(e.offsetX-30)*120/(cv.clientWidth-52)))
+a.ontimeupdate=render;a.onseeked=render;window.onresize=render;a.volume=0.15;select(8)
+</script></body></html>

@@ -142,6 +142,7 @@ class Engine:
         self.step = None
         self.max_tok = 1536
         self.phrasing = False
+        self.stanza = False
         self.vocab = 0
         self.gpu = ""
 
@@ -168,6 +169,7 @@ class Engine:
         sd = torch.load(self.ckpt, map_location="cpu", mmap=True, weights_only=False)
         ta = sd["args"]
         self.phrasing = bool(ta.get("marks", 0))
+        self.stanza = self.phrasing and bool(ta.get("stanza", 0))
         self.max_tok = int(ta.get("max_tok", 1536))
         self.step = sd.get("step")
         try:
@@ -176,7 +178,8 @@ class Engine:
             self.step = None
         with torch.device("meta"):
             M = LiuBaiH(**(ta.get("tiny_cfg") or dict(lora=ta.get("lora", 0))),
-                        blk=ta.get("blk", 8), n_mark=N_MARK if self.phrasing else 0)
+                        blk=ta.get("blk", 8), n_mark=N_MARK if self.phrasing else 0,
+                        n_stanza=self.stanza)
         M.load_state_dict(sd["M"], assign=True)
         M = M.to(torch.bfloat16).eval().to(self.cuda)
         self.M = M
@@ -221,9 +224,9 @@ class Engine:
             lyric_path = self.data / "_incoming.lrc"
             lyric_path.parent.mkdir(parents=True, exist_ok=True)
             lyric_path.write_text(spec["lyrics"] + "\n", encoding="utf-8")
-            lines, marks = G.read_lyrics(lyric_path, with_marks=True)
+            lines, marks, stanza = G.read_lyrics(lyric_path, with_marks=True)
         else:
-            lines, marks = [], []
+            lines, marks, stanza = [], [], []
         plines = lines
         lines = [(t, " ".join(re.sub(r"\[[^\]]*\]", " ", x).split()) or x) for t, x in lines]
         tl = [t for t, _ in lines if t is not None]
@@ -255,7 +258,7 @@ class Engine:
             mode=spec.get("adv_mode", "const"), temp_end=spec.get("adv_temp_end"),
         )
         if self.phrasing:
-            ids, lstart = G.LM.song_ids([x for _, x in lines])
+            ids, lstart = G.LM.song_ids([x for _, x in lines], stanza=stanza if self.stanza else None)
         else:
             ids, lstart = G.letters(lines)
         cap = int(spec["max_sec"] * G.RATE) // G.BLK
@@ -305,6 +308,8 @@ class Engine:
         guide = spec["cfg"] or 0.0
         two = (lambda x: torch.cat([x, x])) if usecfg else (lambda x: x)
         RR = 2 * R if usecfg else R
+        reference = G.load_reference(self.ckpt, self.step) if usecfg else None
+        songs[0]["cfg_null"] = (reference["info"] if reference else "request") if usecfg else "off"
         temps = spec["adv_temp"]
         gens = [torch.Generator(device=dev).manual_seed(int(s["seed"])) for s in songs]
         ts = torch.linspace(0, 1, spec["steps"] + 1, device=dev)
@@ -316,7 +321,10 @@ class Engine:
             if R > 1:
                 cache0 = [{k: v.expand(R, *v.shape[1:]).contiguous() for k, v in cl.items()} for cl in cache0]
             if usecfg:
-                null = M.cache_init(1, dev, torch.tensor([G.SP.encode(G.SP.null_prompt(spec["request"]))], device=dev) % self.vocab)
+                if reference:
+                    null = M.cache_init(1, dev)
+                else:
+                    null = M.cache_init(1, dev, torch.tensor([G.SP.encode(G.SP.null_prompt(spec["request"]))], device=dev) % self.vocab)
                 if R > 1:
                     null = [{k: v.expand(R, *v.shape[1:]).contiguous() for k, v in cl.items()} for cl in null]
                 cache = [{k: torch.cat([cache0[l][k], null[l][k]]) for k in cache0[l]} for l in range(len(cache0))]
@@ -341,7 +349,7 @@ class Engine:
         try:
             self._blocks(songs, spec, progress, cancelled, cache, z, cs, adv, traj, jump,
                          nullw, nulla, gens, ts, two, usecfg, guide, RR, R, cap, D, dev, t0,
-                         phrasing, auto, known, prior, pacers, cals)
+                         phrasing, auto, known, prior, pacers, cals, reference)
         finally:
             del cache, graph, z
             torch.cuda.empty_cache()
@@ -363,10 +371,14 @@ class Engine:
 
     def _blocks(self, songs, spec, progress, cancelled, cache, z, cs, adv, traj, jump,
                 nullw, nulla, gens, ts, two, usecfg, guide, RR, R, cap, D, dev, t0,
-                phrasing, auto, known, prior, pacers, cals):
+                phrasing, auto, known, prior, pacers, cals, reference):
         torch, G, M = self.torch, self.G, self.M
         graph = None
         blk = G.BLK / G.RATE
+        fade = None
+        if spec.get("snapshot_fade"):
+            fade, songs[0]["snapshot_fade_info"] = G.snapshot_fade(
+                M, dev, songs, self.ckpt, reference, spec["snapshot_fade"])
         mark = time.time()
         recent = []
         for i in range(cap):
@@ -386,6 +398,8 @@ class Engine:
             zprev = None if i == 0 else two(z[:, i - 1])
             with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
                 h = M.step_hidden(zprev, WW, cache)
+                if i == 0:
+                    G.inject_reference(cache, R, reference)
                 lg = M.adv(h[:R]).float()
             a = np.array([
                 pacers[r].sample(
@@ -409,20 +423,24 @@ class Engine:
             AA = torch.cat([A, nulla]) if usecfg else A
             x = torch.stack([torch.randn(D, device=dev, generator=g) for g in gens])
             use_graph = zprev is not None
-            if use_graph:
-                if graph is None:
-                    from vae.graph_step import GraphedVelocity
-                    graph = GraphedVelocity(M, cache, two(x), ts[0].expand(RR).contiguous(), WW, AA, zprev)
-                else:
-                    graph.load(cache, WW, AA, zprev)
-            for j in range(spec["steps"]):
+            mix = None
+            if fade is not None and not fade.done:
+                with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                    mix = fade.step(M, cache, tb, zprev, nullw, block=i, cursor=cs, advance=a)
+                if graph is not None and graph.R != (RR if mix is None else 3 * R):
+                    graph = None
+            if mix is not None:
+                x, graph = G.sample_fade_block(x, ts, spec.get("solver", "euler"), M, graph,
+                                               cache, zprev, WW, AA, nullw, nulla, guide, fade, mix, use_graph)
+            else:
                 if use_graph:
-                    v = graph(two(x), ts[j].expand(RR))
-                else:
-                    with torch.autocast("cuda", dtype=torch.bfloat16):
-                        v = M.step_velocity(two(x), ts[j].expand(RR), WW, AA, cache, zprev).float()
-                step = ts[j + 1] - ts[j]
-                x = x + step * ((v[R:] + guide * (v[:R] - v[R:])) if usecfg else v)
+                    if graph is None:
+                        from vae.graph_step import GraphedVelocity
+                        graph = GraphedVelocity(M, cache, two(x), ts[0].expand(RR).contiguous(), WW, AA, zprev)
+                    else:
+                        graph.load(cache, WW, AA, zprev)
+                x = G.sample_flow_block(x, ts, spec.get("solver", "euler"), M, graph, WW, AA,
+                                        cache, zprev, two, guide if usecfg else None)
             z[:, i] = x
             cs += a
             adv += a
@@ -522,6 +540,8 @@ class Engine:
                 best_bad, best_i = score, i
             takes.append(dict(
                 file=name, seed=s["seed"], dur=round(float(s["dur"]), 2), end=end,
+                null_fade_cycles=s.get("null_fade_cycles"),
+                null_fade_mode=s.get("null_fade_mode"), null_fade_end=s.get("null_fade_end"),
                 letters=s["letters"], end_pos=s["end_pos"], skipped=s["skipped"],
                 score=score, spl=s.get("spl"),
                 lines=[dict(text=x["text"], t_in=x["t_in"], t_out=x["t_out"], nlet=x.get("nlet") or 0)
@@ -535,7 +555,8 @@ class Engine:
             id=sid, created=time.strftime("%Y-%m-%dT%H:%M:%S"),
             title=title, style=spec["style"], lyrics=spec["lyrics"], lang=spec["lang"],
             request=spec["request"], instrumental=spec["instrumental"],
-            cfg=spec["cfg"], adv_temp=spec["adv_temp"],
+            snapshot_fade_info=songs[0].get("snapshot_fade_info"),
+            cfg=spec["cfg"], cfg_null=songs[0]["cfg_null"], adv_temp=spec["adv_temp"], solver=spec.get("solver", "euler"),
             adv_mode=spec.get("adv_mode", "const"), adv_temp_end=spec.get("adv_temp_end"), steps=spec["steps"],
             no_dur=spec["no_dur"], auto_dur=spec["auto_dur"], spl=spec.get("spl"),
             ckpt=self.ckpt.name, ckpt_step=self.step, prompt=prompt, trimmed=trimmed,

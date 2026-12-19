@@ -15,6 +15,19 @@ Open http://127.0.0.1:7860 and wait until the header says Ready. The first launc
 
 Songs are written to the SSD at `/run/media/xiaol/B214449214445C0B/rwkv_music/studio/songs/`.
 
+## CFG reference
+
+For text-to-song generation, Studio and the CLI look for a matching `<checkpoint>.null.pt` beside the model. The local 480k checkpoint uses seed 480103 after 96 blocks (30.72 s) of generation with zero text tokens. The saved recurrent matrices and token shifts replace the null rows once, immediately after the audio start step. Both branches then follow the new audio. The reference audio is never mixed into the output. Saved song metadata records the reference under `cfg_null`.
+
+Start Studio with `LIUBAI_CFG_NULL=request ./run.sh` or use `--cfg-null request` with `tools/gen_song.py` to reproduce the request-only baseline. Checkpoints without a snapshot keep request-only guidance. The snapshot must match the checkpoint hash. CFG off bypasses it.
+
+**Snapshot fade** defaults to Off. For 480k text-to-song generation with guidance enabled,
+choose S16 or S48 to blend from S96 toward an earlier state of seed 480103 after the first
+minute. A fresh copy of the selected state fades in every 50 seconds, beginning at 1:00.
+The final fade ends at the last lyric advance or the selected instrumental length.
+The conditional state continues through all cycles and the outro. Choose a length over one minute to hear the transition.
+The numerical labels count warm-up blocks in the saved history. No source audio is played.
+
 ## On a server
 
 The process holds one GPU. Point it at that machine's checkpoint, Python, and MSVAE release.

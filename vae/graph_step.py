@@ -11,9 +11,10 @@ import torch
 
 
 class GraphedVelocity:
-    def __init__(s, M, cache, xt, t, lyr, a, zprev, dtype=torch.bfloat16):
+    def __init__(s, M, cache, xt, t, lyr, a, zprev, dtype=torch.bfloat16, *, own_cache=False):
         s.M, s.dtype, s.R = M, dtype, xt.shape[0]
-        s.cache = [{k: v.clone() for k, v in cl.items()} for cl in cache]
+        # An exclusively owned staging buffer already has stable graph addresses.
+        s.cache = cache if own_cache else [{k: v.clone() for k, v in cl.items()} for cl in cache]
         s.xt, s.t, s.lyr, s.a, s.zprev = xt.clone(), t.clone(), lyr.clone(), a.clone(), zprev.clone()
         st = torch.cuda.Stream(); st.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(st):                                                # warm-up off the capture stream (cuBLAS handles)

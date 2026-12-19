@@ -131,6 +131,11 @@ def prepare(spec, rng=None):
     else:
         cfg = _num({"cfg": raw_cfg}, "cfg", 1.5, 0.1, 8, "Guidance")
 
+    snapshot_fade = spec.get("snapshot_fade")
+    if snapshot_fade is not None:
+        if snapshot_fade not in (16, 48) or cfg is None or "audio" in spec:
+            raise SpecError("Snapshot fade needs S16 or S48, guidance on and no audio prefix.")
+
     temp_given = spec.get("adv_temp") not in (None, "")
     # Without guidance the low temperatures stall the cursor. The grid default there is 1.
     if cfg is None and not temp_given:
@@ -185,7 +190,7 @@ def prepare(spec, rng=None):
 
     return dict(
         title=title, style=style, lyrics=lyrics, instrumental=instrumental,
-        lang=lang, request=request, cfg=cfg, adv_temp=adv, adv_mode=adv_mode,
+        lang=lang, request=request, cfg=cfg, snapshot_fade=snapshot_fade, adv_temp=adv, adv_mode=adv_mode,
         adv_temp_end=adv_end, spl=spl, steps=steps, max_sec=max_sec, dur=dur,
         auto_dur=auto_dur, no_dur=no_dur, seeds=seeds,
     )
