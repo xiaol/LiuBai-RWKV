@@ -145,6 +145,29 @@ class Songs(torch.utils.data.IterableDataset):
                 if x is not None: yield x
 
 
+def lr_scale(step, steps, warmup, anchor=0, original_steps=None):
+    """Stretch only the remaining cosine arc. Resume from the same phase on every restart."""
+    phase = step / steps
+    if anchor:
+        if not original_steps or anchor >= original_steps: raise ValueError("supply the previous schedule length")
+        start = anchor / original_steps
+        phase = step / original_steps if step <= anchor else start + (1 - start) * (step - anchor) / (steps - anchor)
+    return min(1, step / warmup) * (0.1 + 0.45 * (1 + math.cos(math.pi * min(phase, 1))))
+
+
+def completed_streams(seen_dir, streams, roots):
+    """Check for a completed pass over the requested input directories."""
+    count = 0
+    for i in range(streams):
+        path = seen_dir / f"s{i:03d}of{streams}.txt"
+        if path.exists():
+            with path.open("rb") as f:
+                groups = {line.strip() for line in f if line.startswith(b"E ")}
+            finished = {name for group in groups for name in group.split()[1:]}
+            count += {Path(root).name.encode() for root in roots} <= finished
+    return count
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
@@ -158,6 +181,8 @@ def main():
     ap.add_argument("--word-timing", default="", help="optional word timing index")
     ap.add_argument("--nar", type=int, default=192, help="blocks per song that get F rows"); ap.add_argument("--K", type=int, default=2)
     ap.add_argument("--steps", type=int, default=200000); ap.add_argument("--warmup", type=int, default=500)
+    ap.add_argument("--original-steps", type=int, default=0, help="previous schedule length for --full-pass-from")
+    ap.add_argument("--full-pass-from", type=int, default=0, help="S1 checkpoint step starting a new full-song sampler pass")
     ap.add_argument("--lr", type=float, default=6e-5); ap.add_argument("--lr-new", type=float, default=3e-4); ap.add_argument("--lr-delta", type=float, default=1.5e-4)
     ap.add_argument("--adv-w", type=float, default=0.2); ap.add_argument("--ctx-noise", type=float, default=0.3)
     ap.add_argument("--p-null", type=float, default=0.1); ap.add_argument("--p-field", type=float, default=0.3)
@@ -175,6 +200,16 @@ def main():
     ap.add_argument("--eval-every", type=int, default=2500); ap.add_argument("--save-every", type=int, default=2500)
     ap.add_argument("--export-every", type=int, default=10000); ap.add_argument("--n-val", type=int, default=32); ap.add_argument("--val-sec", type=float, default=120.0)
     args = ap.parse_args()
+    if not shard_files(args.data): ap.error("provide a directory of latent shards with --data")
+    if not 0 <= args.p_aux < 1 or (args.p_aux and not args.data_aux):
+        ap.error("use --data-aux with a share in [0, 1)")
+    if args.full_pass_from:
+        if not 0 < args.full_pass_from < min(args.steps, args.original_steps):
+            ap.error("full pass needs a checkpoint before both cosine endpoints")
+        if len({Path(r).name for r in (args.data, args.data_extra, args.data_aux) if r}) != sum(bool(r) for r in (args.data, args.data_extra, args.data_aux)):
+            ap.error("input directories must have unique names")
+        if not (Path(args.out) / "dcp/.metadata").is_file():
+            ap.error("full pass requires an existing DCP")
     args.arch, args.mode, args.head, args.vae, args.enc, args.rate, args.blk, args.lora = "liubai_h", "cursor", "gated", "msvae", "msvae", RATE, 8, 0
     for k_, d in (("marks", 0), ("stanza", 0)):
         if getattr(args, k_) < 0:
@@ -254,6 +289,9 @@ def main():
         for g, b in zip(opt.param_groups, conf_lr): g["base_lr"] = b
         step = int(st["step"]); say(f"resumed at step {step}")
 
+    if args.full_pass_from and step < args.full_pass_from:
+        raise RuntimeError(f"DCP step {step} predates the full-pass anchor {args.full_pass_from}")
+
     def save():
         msd, osd = get_state_dict(M, opt); tmp = out / f"dcp.tmp{step}"
         dcp.save(dict(model=msd, opt=osd, ema=ema, step=torch.tensor(step)), checkpoint_id=str(tmp)); dist.barrier()
@@ -318,7 +356,7 @@ def main():
 
     @torch.no_grad()
     def evaluate():
-        swap_ema(); M.eval(); tg = torch.tensor([0.3, 0.5, 0.7, 0.9], device=dev); acc = torch.zeros(7, device=dev)
+        swap_ema(); M.eval(); tg = torch.tensor([0.3, 0.5, 0.7, 0.9], device=dev); acc = torch.zeros(10, device=dev)
         for i in vmine:
             other = val[(i + 1) % len(val)]
             for k, src in enumerate((None, (other[1][0], other[2]), "null")):
@@ -327,19 +365,53 @@ def main():
                     txt = torch.tensor([SP.encode(SP.null_prompt())], device=dev) % M.emb.num_embeddings
                 else: z, fm, lyr, a_c, a_t, txt, NB = inputs(val[i], src)
                 nar = list(range(0, NB, 4))
-                _, e2 = flow_err(z, z, lyr, a_c, txt, nar, 4, gen=torch.Generator(device=dev).manual_seed(7), tg=tg)
+                logits, e2 = flow_err(z, z, lyr, a_c, txt, nar, 4, gen=torch.Generator(device=dev).manual_seed(7), tg=tg)
+                if k == 0:
+                    valid = fm.min(-1).values > 0
+                    y = a_t.to(dev)[valid]
+                    pred = logits.float()[valid]
+                    acc[7] += F.cross_entropy(pred, y, reduction="sum")
+                    acc[8] += (pred.argmax(-1) == y).sum()
+                    acc[9] += y.numel()
                 w = fm[:, nar].repeat_interleave(4, 1)[..., None].expand_as(e2)
                 acc[k] += (e2 * w).sum() / w.sum().clamp_min(1); acc[3 + k] += (e2[..., S0] * w[..., S0]).sum() / w[..., S0].sum().clamp_min(1)
             acc[6] += 1
         dist.all_reduce(acc); M.train(); swap_ema(); a = (acc[:6] / acc[6].clamp_min(1)).tolist()
-        return dict(fl_own=a[0], gap_swap=a[1] - a[0], gap_null=a[2] - a[0], sem_own=a[3], sgap_swap=a[4] - a[3], sgap_null=a[5] - a[3])
+        return dict(fl_own=a[0], gap_swap=a[1] - a[0], gap_null=a[2] - a[0], sem_own=a[3], sgap_swap=a[4] - a[3], sgap_null=a[5] - a[3],
+                    dev_adv=(acc[7] / acc[9].clamp_min(1)).item(), dev_adv_acc=(acc[8] / acc[9].clamp_min(1)).item())
+
+    def probe_full_song():
+        # Exercise all four shards at maximum length, including backward with the loaded Adam state.
+        # No sampler reads, optimizer updates, or EMA writes.
+        nb = int(args.max_sec * RATE) // GRID
+        z = torch.zeros(1, nb, GRID * 64, device=dev)
+        lyr = torch.full((1, nb, M.wb + M.wf), NULL, dtype=torch.long)
+        advance = torch.zeros(1, nb, dtype=torch.long)
+        txt = torch.zeros(1, args.max_tok, dtype=torch.long, device=dev)
+        nar = np.linspace(0, nb - 1, min(nb, args.nar), dtype=int).tolist()
+        opt.zero_grad(set_to_none=True)
+        lg, err = flow_err(z, z, lyr, advance, txt, nar, args.K)
+        loss = err.mean() + args.adv_w * F.cross_entropy(lg.float()[0], advance[0].to(dev))
+        loss.backward()
+        opt.zero_grad(set_to_none=True)
+        if not torch.isfinite(loss): raise RuntimeError("non-finite full-song probe")
+        peak = torch.tensor(torch.cuda.max_memory_allocated() / 2**30, device=dev)
+        dist.all_reduce(peak, op=dist.ReduceOp.MAX)
+        say(f"full-song probe passed: {nb} blocks, {args.max_tok} prefix, peak across ranks {peak.item():.2f} GiB")
+
+    if args.full_pass_from:
+        with torch.random.fork_rng(devices=[lr_]):
+            probe_full_song()
+        if val: say(f"BASELINE step {step} " + " ".join(f"{k} {v_:.4f}" for k, v_ in evaluate().items()))
 
     roots = [args.data] + [r for r in (args.data_extra, args.data_aux) if r]   # may not exist yet: shard_files() rescans
     dl = iter(torch.utils.data.DataLoader(Songs(roots, args.seed * 1000 + step, args, seen_dir=str(out / "seen"),
         p_group={os.path.basename(args.data_aux.rstrip("/")): args.p_aux} if args.data_aux and args.p_aux > 0 else None), batch_size=None, num_workers=args.workers,
                                           prefetch_factor=4, persistent_workers=True))
     rng = np.random.default_rng([args.seed, rank, step]); t0 = time.time(); accl, n_acc = {}, 0; M.train()
-    sched = lambda s_: min(1, s_ / args.warmup) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(s_, args.steps) / args.steps)))
+    sched = lambda s_: lr_scale(s_, args.steps, args.warmup, args.full_pass_from, args.original_steps)
+    streams = world * args.workers
+    pass_done = False
     while step < args.steps:
         step += 1; x = next(dl); z, fm, lyr, a_c, a_t, txt, NB = inputs(x)
         for g in opt.param_groups: g["lr"] = g["base_lr"] * sched(step)
@@ -359,7 +431,7 @@ def main():
         with torch.no_grad():
             for n_, p in M.named_parameters(): ema[n_].lerp_(p.detach(), 1 - dec)
         for k, v_ in dict(flow=lf.detach(), adv=la.detach(), adv_acc=aac, gn=gn, sec=torch.tensor(NB * 8 / RATE, device=dev),
-                          tok=torch.tensor(float(txt.shape[1]), device=dev)).items(): accl[k] = accl.get(k, 0) + v_
+                          tok=torch.tensor(float(txt.shape[1]), device=dev), adv_frac=valid.any().float()).items(): accl[k] = accl.get(k, 0) + v_
         n_acc += 1
         if step % 50 == 0:
             lrs = "/".join("%.1e" % g["lr"] for g in opt.param_groups)
@@ -367,10 +439,22 @@ def main():
             say(f"step {step} " + " ".join(f"{k} {v_:.4f}" for k, v_ in zip(accl, red.tolist())) +
                 f" lr {lrs} {time.time() - t0:.0f}s mem {torch.cuda.max_memory_allocated() / 2**30:.1f}G host {int(open("/proc/self/status").read().split("VmRSS:")[1].split()[0]) / 2**20:.1f}G")
             accl, n_acc = {}, 0
-        if val and (step % args.eval_every == 0 or step == args.steps):
+        # Drain prefetched songs for 50 steps before the next checkpoint.
+        if args.full_pass_from and (step + 50) % args.save_every == 0:
+            done = torch.zeros((), dtype=torch.int64, device=dev)
+            if main_: done.fill_(completed_streams(out / "seen", streams, roots))
+            dist.broadcast(done, src=0)
+            pass_done = done.item() == streams
+            say(f"full pass step {step}: {done.item()}/{streams} streams complete")
+        final = step == args.steps or (pass_done and step % args.save_every == 0)
+        if val and (step % args.eval_every == 0 or final):
             say(f"EVAL step {step} " + " ".join(f"{k} {v_:.4f}" for k, v_ in evaluate().items()))
-        if step % args.save_every == 0 or step == args.steps: save()
-        if step % args.export_every == 0 or step == args.steps: export()
+        if step % args.save_every == 0 or final: save()
+        if step % args.export_every == 0 or final: export()
+        if final and args.full_pass_from:
+            if not pass_done: raise RuntimeError("S1 step ceiling reached before all sampler streams completed")
+            if main_: (out / "full_pass.done").write_text(f"{step}\n")
+            break
     dist.destroy_process_group()
 
 
